@@ -1,0 +1,22 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Local environment & runtime data
+.env
+.env.local
+data/
+db/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# macOS / editor
+.DS_Store
