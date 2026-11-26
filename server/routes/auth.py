@@ -13,12 +13,15 @@ bp = Blueprint("auth", __name__, url_prefix="/api/v1/auth")
 
 
 def _user_payload(user: dict) -> dict:
-    domain = current_app.config["SETTINGS"].inbound_email_domain
+    settings = current_app.config["SETTINGS"]
+    domain = settings.inbound_email_domain
+    is_admin = bool(user.get("is_admin")) or (str(user.get("email") or "").lower() in settings.admin_emails)
     return {
         "id": user["id"],
         "email": user["email"],
         "display_name": user["display_name"],
         "inbound_email": f"trips+{user['inbound_token']}@{domain}",
+        "is_admin": is_admin,
         "created_at": user["created_at"],
     }
 

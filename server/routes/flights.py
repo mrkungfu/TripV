@@ -1,31 +1,125 @@
-"""Flight status tracking endpoints (/api/v1/flights/...) backed by FlightAware AeroAPI."""
+"""Flight status tracking, provider settings, and usage/limit endpoints (/api/v1/flights/...)."""
 
 from __future__ import annotations
 
-import json
 import re
 
 from flask import Blueprint, current_app, g, jsonify, request
 
-from server.auth import get_trip_access, require_auth
-from server.db import get_db, row_to_dict, rows_to_dicts
+from server.auth import get_trip_access, require_admin, require_auth
+from server.db import get_db, rows_to_dicts
 from server.services.flights import (
-    FlightAwareAeroAPIProvider,
-    FlightProviderError,
-    upsert_flight_tracking,
+    VALID_FLIGHT_PROVIDERS,
+    FlightSettingsValidationError,
+    build_flight_providers,
+    get_flight_settings,
+    get_flight_usage_report,
+    lookup_flight_status,
+    reset_flight_settings,
+    update_flight_settings,
 )
 
 bp = Blueprint("flights", __name__, url_prefix="/api/v1")
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 
 
-def _get_provider():
-    custom = current_app.config.get("FLIGHT_PROVIDER")
-    if custom is not None:
-        return custom
+def _get_providers():
     s = current_app.config["SETTINGS"]
-    return FlightAwareAeroAPIProvider(api_key=s.flightaware_api_key, base_url=s.flightaware_base_url)
+    custom_single = current_app.config.get("FLIGHT_PROVIDER")
+    custom_map = current_app.config.get("FLIGHT_PROVIDERS")
+    return build_flight_providers(
+        s,
+        custom_provider=custom_single,
+        custom_providers=custom_map,
+    )
+
+
+def _settings_response_payload(conn, settings) -> dict:
+    fcfg = get_flight_settings(conn, settings)
+    providers = _get_providers()
+    enriched_providers = {}
+    for pname in VALID_FLIGHT_PROVIDERS:
+        prov = providers.get(pname)
+        enriched_providers[pname] = {
+            **fcfg["providers"][pname],
+            "configured": bool(prov and prov.configured),
+        }
+    return {
+        "settings": {
+            **fcfg,
+            "providers": enriched_providers,
+        }
+    }
+
+
+@bp.get("/flights/settings")
+@require_admin
+def get_flights_settings():
+    """Return effective flight provider routing, override, and limit settings (admin/dev)."""
+    conn = get_db()
+    settings = current_app.config["SETTINGS"]
+    return jsonify(_settings_response_payload(conn, settings))
+
+
+@bp.route("/flights/settings", methods=["PUT", "PATCH"])
+@require_admin
+def update_flights_settings():
+    """Update default flight provider, dev/admin global override, or usage limits."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "invalid_payload", "message": "JSON object body is required."}), 400
+
+    conn = get_db()
+    settings = current_app.config["SETTINGS"]
+    try:
+        update_flight_settings(conn, settings, body, updated_by=g.current_user["id"])
+    except FlightSettingsValidationError as exc:
+        return jsonify({"error": "invalid_settings", "message": str(exc)}), 400
+
+    return jsonify(_settings_response_payload(conn, settings))
+
+
+@bp.delete("/flights/settings")
+@require_admin
+def reset_flights_settings():
+    """Reset persisted runtime flight settings back to environment (.env) defaults."""
+    conn = get_db()
+    settings = current_app.config["SETTINGS"]
+    reset_flight_settings(conn, settings)
+    return jsonify(_settings_response_payload(conn, settings))
+
+
+@bp.get("/flights/usage")
+@require_admin
+def get_flights_usage():
+    """Return FlightAware & AeroDataBox usage, remaining quotas, and estimated costs (admin/dev)."""
+    date_arg = (request.args.get("date") or "").strip() or None
+    month_arg = (request.args.get("month") or "").strip() or None
+    if date_arg and not _DATE_RE.match(date_arg):
+        return jsonify({"error": "invalid_date", "message": "Query param 'date' must be YYYY-MM-DD."}), 400
+    if month_arg and not _MONTH_RE.match(month_arg):
+        return jsonify({"error": "invalid_month", "message": "Query param 'month' must be YYYY-MM."}), 400
+
+    recent_raw = request.args.get("recent_limit", "20")
+    try:
+        recent_limit = int(recent_raw)
+    except ValueError:
+        return jsonify({"error": "invalid_limit", "message": "'recent_limit' must be an integer."}), 400
+
+    conn = get_db()
+    settings = current_app.config["SETTINGS"]
+    providers = _get_providers()
+    report = get_flight_usage_report(
+        conn,
+        settings,
+        providers,
+        date_str=date_arg,
+        month_str=month_arg,
+        recent_limit=recent_limit,
+    )
+    return jsonify(report)
 
 
 @bp.get("/flights/<ident>")
@@ -37,9 +131,44 @@ def get_flight_status(ident: str):
         return jsonify({"error": "invalid_date", "message": "Query param 'date' (YYYY-MM-DD) is required."}), 400
 
     refresh = request.args.get("refresh", "0").lower() in ("1", "true", "yes")
+    force = request.args.get("force", "0").lower() in ("1", "true", "yes")
+    requested_provider = (request.args.get("provider") or "").strip().lower() or None
+
+    if requested_provider is not None:
+        if not g.current_user.get("is_admin"):
+            return (
+                jsonify(
+                    {
+                        "error": "admin_required",
+                        "message": "Per-request flight provider override requires admin privileges.",
+                    }
+                ),
+                403,
+            )
+        if requested_provider not in VALID_FLIGHT_PROVIDERS:
+            return (
+                jsonify(
+                    {
+                        "error": "invalid_provider",
+                        "message": f"Unknown provider '{requested_provider}'. Valid providers: {', '.join(VALID_FLIGHT_PROVIDERS)}.",
+                    }
+                ),
+                400,
+            )
+
+    if force and not g.current_user.get("is_admin"):
+        return (
+            jsonify(
+                {
+                    "error": "admin_required",
+                    "message": "Forcing refresh past cooldown requires admin privileges.",
+                }
+            ),
+            403,
+        )
+
     trip_id = request.args.get("trip_id")
     leg_id = request.args.get("leg_id")
-    clean_ident = "".join(ident.split()).upper()
 
     conn = get_db()
     resolved_leg_id: str | None = None
@@ -54,42 +183,30 @@ def get_flight_status(ident: str):
             ).fetchone()
             resolved_leg_id = leg_row["id"] if leg_row else None
 
-    provider = _get_provider()
-    cached = row_to_dict(
-        conn.execute(
-            "SELECT * FROM flight_tracking WHERE flight_ident = ? AND flight_date = ? AND provider = ?",
-            (clean_ident, flight_date, provider.name),
-        ).fetchone()
+    settings = current_app.config["SETTINGS"]
+    custom_single = current_app.config.get("FLIGHT_PROVIDER")
+    providers = _get_providers()
+    fallback_default = (
+        custom_single.name
+        if (custom_single is not None and custom_single.name not in VALID_FLIGHT_PROVIDERS)
+        else None
     )
-    if cached and not refresh:
-        cached.pop("raw_json", None)
-        return jsonify({"flight": cached, "cached": True, "changes": []})
 
-    if not provider.configured:
-        if cached:
-            cached.pop("raw_json", None)
-            return jsonify({"flight": cached, "cached": True, "changes": []})
-        return (
-            jsonify(
-                {
-                    "error": "provider_unconfigured",
-                    "message": "FLIGHTAWARE_API_KEY is not configured.",
-                }
-            ),
-            503,
-        )
-
-    try:
-        rec = provider.fetch_flight(clean_ident, flight_date)
-    except FlightProviderError as exc:
-        return jsonify({"error": "provider_error", "message": str(exc)}), 502
-
-    if rec is None:
-        return jsonify({"error": "not_found", "message": f"No flight found for {clean_ident} on {flight_date}."}), 404
-
-    saved, changes = upsert_flight_tracking(conn, rec, trip_id=trip_id, leg_id=resolved_leg_id)
-    saved.pop("raw_json", None)
-    return jsonify({"flight": saved, "cached": False, "changes": changes})
+    payload, status_code = lookup_flight_status(
+        conn,
+        settings,
+        ident=ident,
+        flight_date=flight_date,
+        refresh=refresh,
+        force=force,
+        requested_provider=requested_provider,
+        user_id=g.current_user["id"],
+        trip_id=trip_id,
+        leg_id=resolved_leg_id,
+        providers=providers,
+        fallback_default_provider=fallback_default,
+    )
+    return jsonify(payload), status_code
 
 
 @bp.get("/trips/<trip_id>/flights")

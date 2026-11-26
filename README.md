@@ -224,10 +224,12 @@ app and a future native iOS app.
 - **Google Maps Platform (cached)**: Geocoding, Places Text Search (New), and Time Zone
   API clients (`/api/v1/geo/{geocode,places,timezone}`) cached in SQLite (`geocode_cache`)
   to minimize API spend.
-- **Flight status tracking**: FlightAware AeroAPI v4 provider (`/api/v1/flights/<ident>`)
-  tracking scheduled/estimated/actual gate times, terminals, gates, baggage claim, delays,
-  and aircraft registration—cached in `flight_tracking` with change-diff detection on
-  refresh, plus a stub for future `adsb.lol` live aircraft lookups.
+- **Flight status tracking**: Supports both **FlightAware AeroAPI v4** and **AeroDataBox
+  via RapidAPI** (`/api/v1/flights/<ident>`) tracking scheduled/estimated/actual gate times,
+  terminals, gates, baggage claim, delays, and aircraft registration—cached in
+  `flight_tracking` with change-diff detection on refresh, per-provider daily/monthly usage
+  & cost tracking (`flight_provider_usage`), automatic limit fallback, configurable default
+  and dev/admin overrides, plus a stub for future `adsb.lol` live aircraft lookups.
 
 ### Setup, management & running
 
@@ -264,7 +266,10 @@ uv run tripv-server serve --host 0.0.0.0 --port 5050 --no-debug
 | Command | What it does |
 |---|---|
 | `uv run tripv-server init-db` | Creates `data/` and runs any unapplied SQL files in `server/migrations/`. |
-| `uv run tripv-server create-user --email … --password …` | Creates a user and prints their `inbound_email` and a ready-to-use Bearer token. |
+| `uv run tripv-server create-user --email … --password … [--admin]` | Creates a user (optionally with admin/dev privileges) and prints their `inbound_email` and a ready-to-use Bearer token. |
+| `uv run tripv-server set-admin --email … [--revoke]` | Grants or revokes admin/dev privileges for an existing user. |
+| `uv run tripv-server flight-settings [--default …] [--override …]` | Views or updates the default flight provider, global dev/admin override, refresh cooldown, and per-provider daily/monthly limits. |
+| `uv run tripv-server flight-usage [--date …] [--month …]` | Prints usage counts, remaining quotas, rate-limit headers, and estimated costs for both FlightAware and AeroDataBox. |
 | `uv run tripv-server sync-airports [--source …] [--only-iata]` | Upserts OurAirports `airports.csv` into SQLite (idempotent; suitable for a weekly cron job). |
 | `uv run tripv-server ingest-eml path/to/msg.eml --user-email …` | Feeds a local `.eml` file through the full archive → MIME/attachment → parser/AI → proposal pipeline. |
 | `uv run tripv-server reparse-emails [--domain delta.com] [--only-flagged]` | Re-runs parsers over saved raw `.eml` files after adding or updating a dedicated parser. |
@@ -407,26 +412,38 @@ curl -s -X POST "$BASE/api/v1/trips" \
 
 ### Flight status providers: FlightAware AeroAPI & AeroDataBox
 
-- **FlightAware AeroAPI v4 (built-in default)**:
-  - Strongest all-around coverage for your wishlist: scheduled/estimated/actual gate-to-gate
-    (`out`/`in`) times, origin & destination terminals and gates, baggage claim carousels,
-    delays/cancellations/diversions, and aircraft registration (which lets you bridge into
-    `adsb.lol` later via `AdsbLolLiveTracker`).
-  - **Cost tips**: AeroAPI is pay-per-query. Responses are cached in `flight_tracking` so
-    repeated reads don't re-hit the API unless `?refresh=1` is passed. In production, only
-    poll within ~24–36 hours of departure—or register AeroAPI's push webhook alerts per
-    flight so FlightAware pushes gate/time changes to you instead of polling.
-- **AeroDataBox (lower-cost alternative)**:
-  - A strong budget-friendly alternative (available via RapidAPI or direct API) with a
-    low-cost tier and solid coverage of flight schedules, live status, terminals, gates,
-    and baggage claim at most major airports.
-  - Trade-off: FlightAware generally has more consistent global gate/baggage coverage and
-    first-class push alerts, while AeroDataBox is much cheaper per lookup if you track
-    many flights frequently.
-  - Because `server/services/flights.py` defines a small `FlightStatusProvider` interface,
-    you can add an `AeroDataBoxProvider` subclass later (or use AeroDataBox for routine
-    schedule checks and FlightAware for day-of-travel gate/baggage updates) without
-    changing any routes or database tables.
+Both **FlightAware AeroAPI v4** (`flightaware`) and **AeroDataBox via RapidAPI** (`aerodatabox`)
+are built in and implement `FlightStatusProvider` in `server/services/flights.py`:
+
+- **FlightAware AeroAPI v4** (`FLIGHTAWARE_API_KEY`):
+  - Strongest all-around coverage: scheduled/estimated/actual gate-to-gate (`out`/`in`)
+    times, origin & destination terminals and gates, baggage claim carousels,
+    delays/cancellations/diversions, and aircraft registration (for bridging into
+    `adsb.lol` via `AdsbLolLiveTracker`).
+- **AeroDataBox via RapidAPI** (`AERODATABOX_RAPIDAPI_KEY`):
+  - Budget-friendly alternate provider via RapidAPI (`aerodatabox.p.rapidapi.com`) with
+    flight schedules, live status, terminals, gates, baggage belts, aircraft model/reg,
+    and computed delays. Explicitly disables optional add-on flags (`withFlightPlan=false`,
+    `withAircraftImage=false`, `withLocation=false`) to avoid extra billing multipliers.
+- **Usage tracking, limits & cost controls**:
+  - Every live lookup (and limit-blocked attempt) for both providers is logged in
+    `flight_provider_usage` with billable units, estimated USD cost, HTTP status, and any
+    upstream RapidAPI rate-limit headers.
+  - Configure daily/monthly limits per provider (`FLIGHTAWARE_DAILY_LIMIT`,
+    `FLIGHTAWARE_MONTHLY_LIMIT`, `AERODATABOX_DAILY_LIMIT`, `AERODATABOX_MONTHLY_LIMIT`)
+    and optional refresh cooldown (`FLIGHT_MIN_REFRESH_INTERVAL_SEC`).
+  - When `fallback_on_limit` is enabled and no explicit override is active, hitting a
+    provider's limit (or leaving it unconfigured) automatically falls back to the alternate
+    provider; cached reads also reuse existing records across providers to avoid duplicate spend.
+- **Default provider & dev/admin overrides**:
+  - Set the default via `FLIGHT_PROVIDER_DEFAULT` in `.env` or at runtime via
+    `PUT /api/v1/flights/settings` / `uv run tripv-server flight-settings --default aerodatabox`.
+  - Admin/dev users (`is_admin=1` or listed in `TRIPV_ADMIN_EMAILS`) can set a global
+    override (`provider_override` via `/api/v1/flights/settings`, `FLIGHT_PROVIDER_OVERRIDE`,
+    or `flight-settings --override flightaware`), pass a per-request override
+    (`GET /api/v1/flights/KL1395?date=2026-09-05&provider=aerodatabox&refresh=1`), force
+    past refresh cooldown (`&force=1`), and inspect usage/limits at
+    `GET /api/v1/flights/usage` (or `uv run tripv-server flight-usage`).
 
 ## Files
 

@@ -8,6 +8,7 @@ from werkzeug.exceptions import HTTPException
 from server.config import Settings, load_settings
 from server.db import close_db, get_db, init_db
 from server.parsers import DEFAULT_REGISTRY
+from server.services.flights import get_flight_settings
 from server.routes import (
     airports,
     attachments,
@@ -52,6 +53,7 @@ def create_app(settings: Settings | None = None) -> Flask:
         conn = get_db()
         airport_count = conn.execute("SELECT COUNT(*) FROM airports").fetchone()[0]
         registry = app.config.get("PARSER_REGISTRY") or DEFAULT_REGISTRY
+        flight_cfg = get_flight_settings(conn, cfg)
         return jsonify(
             {
                 "status": "ok",
@@ -62,7 +64,13 @@ def create_app(settings: Settings | None = None) -> Flask:
                     "openrouter": bool(cfg.openrouter_api_key),
                     "google_maps": bool(cfg.google_maps_api_key),
                     "flightaware": bool(cfg.flightaware_api_key),
+                    "aerodatabox": bool(cfg.aerodatabox_rapidapi_key),
                     "inbound_email_secret": bool(cfg.inbound_email_secret),
+                },
+                "flight_provider": {
+                    "default": flight_cfg["default_provider"],
+                    "override": flight_cfg["provider_override"],
+                    "effective": flight_cfg["effective_provider"],
                 },
             }
         )

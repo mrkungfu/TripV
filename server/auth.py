@@ -7,7 +7,7 @@ import secrets
 from functools import wraps
 from typing import Any, Callable
 
-from flask import g, jsonify, request
+from flask import current_app, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from server.db import get_db, new_id, row_to_dict, utc_now
@@ -31,6 +31,7 @@ def create_user(
     email: str,
     password: str,
     display_name: str = "",
+    is_admin: bool = False,
 ) -> dict[str, Any]:
     now = utc_now()
     user_id = new_id()
@@ -39,16 +40,42 @@ def create_user(
     with conn:
         conn.execute(
             """
-            INSERT INTO users (id, email, display_name, password_hash, inbound_token, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO users (id, email, display_name, password_hash, inbound_token, is_admin, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (user_id, email_norm, display_name.strip(), hash_password(password), inbound_token, now, now),
+            (user_id, email_norm, display_name.strip(), hash_password(password), inbound_token, int(is_admin), now, now),
         )
     row = conn.execute(
-        "SELECT id, email, display_name, inbound_token, created_at, updated_at FROM users WHERE id = ?",
+        "SELECT id, email, display_name, inbound_token, is_admin, created_at, updated_at FROM users WHERE id = ?",
         (user_id,),
     ).fetchone()
-    return dict(row)
+    user = dict(row)
+    user["is_admin"] = bool(user["is_admin"])
+    return user
+
+
+def set_user_admin(conn, *, email: str, is_admin: bool = True) -> dict[str, Any] | None:
+    email_norm = email.strip().lower()
+    with conn:
+        cur = conn.execute(
+            "UPDATE users SET is_admin = ?, updated_at = ? WHERE email = ?",
+            (int(is_admin), utc_now(), email_norm),
+        )
+    if cur.rowcount == 0:
+        return None
+    row = conn.execute(
+        "SELECT id, email, display_name, inbound_token, is_admin, created_at, updated_at FROM users WHERE email = ?",
+        (email_norm,),
+    ).fetchone()
+    if not row:
+        return None
+    user = dict(row)
+    user["is_admin"] = bool(user["is_admin"])
+    return user
+
+
+def is_user_admin(user: dict[str, Any], admin_emails: tuple[str, ...] = ()) -> bool:
+    return bool(user.get("is_admin")) or (str(user.get("email") or "").strip().lower() in admin_emails)
 
 
 def issue_api_token(
@@ -101,7 +128,7 @@ def authenticate_request() -> dict[str, Any] | None:
     row = conn.execute(
         """
         SELECT t.id AS token_id, t.expires_at, t.revoked_at,
-               u.id, u.email, u.display_name, u.inbound_token, u.created_at, u.updated_at
+               u.id, u.email, u.display_name, u.inbound_token, u.is_admin, u.created_at, u.updated_at
         FROM api_tokens t
         JOIN users u ON u.id = t.user_id
         WHERE t.token_hash = ?
@@ -122,11 +149,14 @@ def authenticate_request() -> dict[str, Any] | None:
     with conn:
         conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now, row["token_id"]))
 
+    settings = current_app.config.get("SETTINGS")
+    admin_emails = getattr(settings, "admin_emails", ()) if settings else ()
     user = {
         "id": row["id"],
         "email": row["email"],
         "display_name": row["display_name"],
         "inbound_token": row["inbound_token"],
+        "is_admin": bool(row["is_admin"]) or (row["email"].lower() in admin_emails),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -141,6 +171,19 @@ def require_auth(fn: Callable[..., Any]) -> Callable[..., Any]:
         user = authenticate_request()
         if user is None:
             return jsonify({"error": "authentication_required", "message": "Valid Bearer token required."}), 401
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def require_admin(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        user = authenticate_request()
+        if user is None:
+            return jsonify({"error": "authentication_required", "message": "Valid Bearer token required."}), 401
+        if not user.get("is_admin"):
+            return jsonify({"error": "admin_required", "message": "Admin privileges required."}), 403
         return fn(*args, **kwargs)
 
     return wrapper
