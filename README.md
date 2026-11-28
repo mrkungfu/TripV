@@ -5,16 +5,19 @@ An interactive, dependency-free trip visualizer: an animated world map, a space�
 config so it works for **any** trip, plus an editor page for building and maintaining
 those configs.
 
-No build step, no server-side anything. Open the pages in a browser (or host the
-folder as static files):
+No build step required. You can use the frontend standalone as static files (data stays
+in your browser's `localStorage`), or run the optional Python + Flask + SQLite backend
+server (`server/`) for syncing, sharing, inbound email parsing, flight tracking,
+journals, and saved places:
 
 | Page | What it does |
 |---|---|
 | `index.html` | The viewer. Loads the active saved trip, or the bundled fictional demo. You can also drag-and-drop a `.trip.json` file onto it. |
 | `editor.html` | Create/edit trip configs: validate, format, import/export files, manage the trips saved in your browser, and convert pasted TripIt-style itinerary text (flights, buses/transfers, lodging, activities and their notes) into a draft config. |
 
-> Tip: browsers are happiest when the pages are served over HTTP. From this folder:
-> `python3 -m http.server 8000` then open <http://localhost:8000/>.
+> Tip: browsers are happiest when the pages are served over HTTP. Static-only:
+> `python3 -m http.server 8000` then open <http://localhost:8000/>. With the backend dev
+> server: `uv run tripv-server serve` then open <http://127.0.0.1:5000/>.
 
 ## Privacy model
 
@@ -166,6 +169,282 @@ The schema intentionally matches the old page's inline `PLACES` / `LEGS` / `STAY
 then Validate, name, and save. (The old per-place `LBL` map is now an optional `lbl`
 array on each place.)
 
+## Backend server (dev)
+
+An optional, minimal-dependency **Python + Flask + raw SQLite** (no ORM) backend managed
+with [`uv`](https://docs.astral.sh/uv/). Runtime dependencies are just `flask` (everything
+else uses the Python 3.13 standard library). It serves both the existing static frontend
+(`/` and `/editor.html`) and a versioned JSON API under `/api/v1/` designed for the web
+app and a future native iOS app.
+
+### What the server can do
+
+- **Trip sync & normalized SQLite storage**: Stores trips across normalized tables
+  (`trips`, `trip_places`, `trip_legs`, `trip_stays`, `trip_events`) while round-tripping
+  losslessly to the viewer's JSON config format. Supports full-config sync and granular
+  per-item CRUD, monotonic `version` + `ETag` (`If-Match` / `If-None-Match` → `304` /
+  `409 Conflict`), and delta sync with deletion tombstones
+  (`GET /api/v1/trips?since=<iso>&include_deleted=1`).
+- **Multi-device auth**: Email/password registration and opaque per-device Bearer tokens
+  (SHA-256 hashed in SQLite, ideal for web and iOS Keychain). Each user automatically gets
+  a unique inbound forwarding email address (`trips+<token>@<INBOUND_EMAIL_DOMAIN>`).
+- **Trip sharing**: Share with another registered user (`viewer` or `editor`) or mint an
+  unguessable share link (`GET /api/v1/shared/<token>`) with optional expiry and
+  `redact_private: true` (strips `conf`, `phone`, and `det` door codes/notes).
+- **City-only trips & reconciliation proposals**: Start a trip with just city stops
+  (`trip_stops`) and zero bookings—`GET /api/v1/trips/<id>/viewer-config` synthesizes
+  dashed `gap` legs so the map/calendar can render immediately. As bookings arrive, the
+  reconciliation engine (`POST /api/v1/trips/<id>/reconcile`) flags or proposes updates
+  when stays or legs cross planned city entry/exit dates, overlap another city stop, or
+  conflict with each other (`stop_extend_start`, `stop_extend_end`, `stop_insert`,
+  `location_mismatch`, `overlap_conflict`). Unlocked stops can optionally auto-adjust
+  (`auto_apply_unlocked: true`) with an audit trail; locked stops and conflicts wait for
+  user approval/dismissal.
+- **Inbound email archive, parsing & AI fallback**:
+  - Saves every forwarded raw RFC 822 `.eml` file to disk (`data/emails/`) and indexes
+    metadata/text/HTML in `inbound_emails` for quick reference and future re-parsing.
+  - Runs a pluggable `ParserRegistry` (empty by default until dedicated platform parsers
+    are added). When no dedicated parser matches or one fails, falls back to **OpenRouter**
+    and flags `needs_dedicated_parser = 1` so you can see which sender domains need
+    dedicated parsers (`GET /api/v1/emails?needs_dedicated_parser=true`).
+  - Automatically extracts useful attachments (PDFs, `.pkpass`, `.ics` calendar invites,
+    boarding passes, QR/barcode images) into content-addressed storage (`data/blobs/`)
+    while skipping tiny tracking pixels and social icons.
+  - Auto-matches bookings to a trip by date overlap and queues a reviewable
+    `booking_import` proposal.
+- **Daily journals (Markdown)**: One Markdown entry per trip day stored in SQLite for
+  sync/sharing, with linked photos and portable YAML-frontmatter Markdown export at
+  `GET /api/v1/trips/<id>/journals/YYYY-MM-DD.md`.
+- **Saved places**: Personal or trip-scoped restaurants, cafes, sights, and memorable
+  spots with Markdown notes (`notes_md`), ratings, visited status, tags, Google Place ID,
+  and linked photos.
+- **OurAirports catalog**: Ingests OurAirports' `airports.csv` into SQLite for fast local
+  IATA/ICAO/city lookup (`/api/v1/airports/<code>`, `/api/v1/airports?q=...`) and automatic
+  coordinate enrichment of parsed flight legs.
+- **Google Maps Platform (cached)**: Geocoding, Places Text Search (New), and Time Zone
+  API clients (`/api/v1/geo/{geocode,places,timezone}`) cached in SQLite (`geocode_cache`)
+  to minimize API spend.
+- **Flight status tracking**: Supports both **FlightAware AeroAPI v4** and **AeroDataBox
+  via RapidAPI** (`/api/v1/flights/<ident>`) tracking scheduled/estimated/actual gate times,
+  terminals, gates, baggage claim, delays, and aircraft registration—cached in
+  `flight_tracking` with change-diff detection on refresh, per-provider daily/monthly usage
+  & cost tracking (`flight_provider_usage`), automatic limit fallback, configurable default
+  and dev/admin overrides, plus a stub for future `adsb.lol` live aircraft lookups.
+
+### Setup, management & running
+
+Requires [`uv`](https://docs.astral.sh/uv/) (Python 3.13 is pinned in `.python-version`).
+
+```bash
+# 1. Install dependencies (flask + pytest dev group)
+uv sync
+
+# 2. Optional: create a local .env from the template (none of the external API keys are
+#    required for local dev—unconfigured providers degrade gracefully)
+cp .env.example .env
+
+# 3. Initialize / migrate SQLite (default: data/tripv.sqlite3)
+uv run tripv-server init-db
+
+# 4. Create a local dev user (prints user_id, inbound_email, and an initial Bearer token)
+uv run tripv-server create-user --email you@example.com --password "changeme123" --name "You"
+
+# 5. Optional: load the OurAirports catalog into SQLite (safe to re-run via cron later)
+uv run tripv-server sync-airports
+# Or only commercial/IATA airports, or from a local clone of davidmegginson/ourairports-data:
+uv run tripv-server sync-airports --only-iata
+uv run tripv-server sync-airports --source /path/to/ourairports-data/airports.csv
+
+# 6. Start the Flask dev server (serves viewer at http://127.0.0.1:5000/ and API at /api/v1/)
+uv run tripv-server serve
+# Custom host/port:
+uv run tripv-server serve --host 0.0.0.0 --port 5050 --no-debug
+```
+
+#### Useful management commands
+
+| Command | What it does |
+|---|---|
+| `uv run tripv-server init-db` | Creates `data/` and runs any unapplied SQL files in `server/migrations/`. |
+| `uv run tripv-server create-user --email … --password … [--admin]` | Creates a user (optionally with admin/dev privileges) and prints their `inbound_email` and a ready-to-use Bearer token. |
+| `uv run tripv-server set-admin --email … [--revoke]` | Grants or revokes admin/dev privileges for an existing user. |
+| `uv run tripv-server flight-settings [--default …] [--override …]` | Views or updates the default flight provider, global dev/admin override, refresh cooldown, and per-provider daily/monthly limits. |
+| `uv run tripv-server flight-usage [--date …] [--month …]` | Prints usage counts, remaining quotas, rate-limit headers, and estimated costs for both FlightAware and AeroDataBox. |
+| `uv run tripv-server sync-airports [--source …] [--only-iata]` | Upserts OurAirports `airports.csv` into SQLite (idempotent; suitable for a weekly cron job). |
+| `uv run tripv-server ingest-eml path/to/msg.eml --user-email …` | Feeds a local `.eml` file through the full archive → MIME/attachment → parser/AI → proposal pipeline. |
+| `uv run tripv-server reparse-emails [--domain delta.com] [--only-flagged]` | Re-runs parsers over saved raw `.eml` files after adding or updating a dedicated parser. |
+| `uv run pytest -v` | Runs the automated test suite (isolated temp SQLite DBs; no network required). |
+
+> Resetting the dev database: stop the server, remove `data/tripv.sqlite3*` (and
+> optionally `data/emails/` & `data/blobs/`), then run `uv run tripv-server init-db`.
+
+### Getting started with manual testing
+
+With `uv run tripv-server serve` running in one terminal, run these in another:
+
+```bash
+BASE=http://127.0.0.1:5000
+
+# 1. Health check (DB status, airport count, registered dedicated parsers, configured keys)
+curl -s "$BASE/api/v1/health" | python3 -m json.tool
+
+# 2. Register a user and capture the Bearer token + personal inbound email
+AUTH_JSON=$(curl -s -X POST "$BASE/api/v1/auth/register" \
+  -H "Content-Type: application/json" \
+  -d '{"email":"dev@example.com","password":"password123","display_name":"Dev","device_name":"curl"}')
+echo "$AUTH_JSON" | python3 -m json.tool
+
+TOKEN=$(echo "$AUTH_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
+INBOUND_EMAIL=$(echo "$AUTH_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['user']['inbound_email'])")
+
+# 3. Create a city-only trip (no bookings yet)
+TRIP_JSON=$(curl -s -X POST "$BASE/api/v1/trips" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "title": "Japan Idea",
+    "stops": [
+      {"place_key":"tyo","name":"Tokyo","country_code":"JP","lat":35.6762,"lon":139.6503,"utc_offset":540,"arrive_at":"2026-09-06","depart_at":"2026-09-10"},
+      {"place_key":"kyo","name":"Kyoto","country_code":"JP","lat":35.0116,"lon":135.7681,"utc_offset":540,"arrive_at":"2026-09-10","depart_at":"2026-09-14","locked":true}
+    ]
+  }')
+TRIP_ID=$(echo "$TRIP_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['trip']['id'])")
+
+# Inspect viewer-ready JSON (synthesizes a dashed gap leg between Tokyo and Kyoto)
+curl -s "$BASE/api/v1/trips/$TRIP_ID/viewer-config" -H "Authorization: Bearer $TOKEN" | python3 -m json.tool
+
+# 4. Add a stay that crosses Tokyo's planned exit into Kyoto, then run reconciliation
+curl -s -X POST "$BASE/api/v1/trips/$TRIP_ID/stays" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"place":"tyo","name":"Shinjuku Hotel","in":"2026-09-06T15:00:00+09:00","out":"2026-09-11T11:00:00+09:00","det":"PIN: 4321"}' \
+  | python3 -m json.tool
+
+curl -s -X POST "$BASE/api/v1/trips/$TRIP_ID/reconcile" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"auto_apply_unlocked":false}' | python3 -m json.tool
+
+# 5. Create a redacted public share link and fetch it without authentication
+SHARE_TOKEN=$(curl -s -X POST "$BASE/api/v1/trips/$TRIP_ID/shares" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"role":"viewer","redact_private":true,"label":"Family"}' \
+  | python3 -c "import sys,json; print(json.load(sys.stdin)['share']['share_token'])")
+
+curl -s "$BASE/api/v1/shared/$SHARE_TOKEN" | python3 -m json.tool
+
+# 6. Write a daily Markdown journal and export it as .md
+curl -s -X PUT "$BASE/api/v1/trips/$TRIP_ID/journals/2026-09-07" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Shinjuku & Tsukiji","place_key":"tyo","body_md":"## Morning\n\nGreat coffee and tamagoyaki."}' \
+  | python3 -m json.tool
+
+curl -s "$BASE/api/v1/trips/$TRIP_ID/journals/2026-09-07.md" -H "Authorization: Bearer $TOKEN"
+
+# 7. Save a restaurant/sight and search saved places
+curl -s -X POST "$BASE/api/v1/saved-places" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"trip_id\":\"$TRIP_ID\",\"place_key\":\"tyo\",\"name\":\"Sushi Dai\",\"category\":\"restaurant\",\"notes_md\":\"Go early for omakase.\",\"tags\":[\"sushi\"]}" \
+  | python3 -m json.tool
+
+# 8. Simulate an inbound email webhook (uses INBOUND_EMAIL_SECRET from .env)
+curl -s -X POST "$BASE/api/v1/inbound/email" \
+  -H "X-Inbound-Secret: dev-inbound-secret" \
+  -H "X-Envelope-To: $INBOUND_EMAIL" \
+  -H "Content-Type: message/rfc822" \
+  --data-binary $'From: bookings@exampleair.com\r\nTo: '"$INBOUND_EMAIL"$'\r\nSubject: Flight Confirmation EXQ7R2\r\nDate: Sat, 01 Aug 2026 12:00:00 +0000\r\n\r\nFlight EX 810 SEA -> NRT departs 2026-09-05 10:45 AM.' \
+  | python3 -m json.tool
+
+# List emails flagged as needing a dedicated parser (grouped by sender_domain)
+curl -s "$BASE/api/v1/emails?needs_dedicated_parser=true" \
+  -H "Authorization: Bearer $TOKEN" | python3 -m json.tool
+
+# 9. Airport lookup (after running `uv run tripv-server sync-airports`)
+curl -s "$BASE/api/v1/airports/SEA" | python3 -m json.tool
+curl -s "$BASE/api/v1/airports?q=Tokyo" | python3 -m json.tool
+```
+
+You can also import an entire existing `.trip.json` export directly into the server:
+
+```bash
+curl -s -X POST "$BASE/api/v1/trips" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"config\": $(cat /path/to/my-trip.trip.json)}" | python3 -m json.tool
+```
+
+### Inbound email handling tips
+
+- **Cloudflare Email Routing + Email Workers (recommended)**:
+  - Free for personal/small-scale use and preserves the exact, unmodified RFC 822 raw
+    message (`message.raw`), so PDF boarding passes, Apple Wallet `.pkpass` files, `.ics`
+    calendar invites, and inline QR/barcode images arrive intact.
+  - A ready-to-adapt starter Worker lives in `tools/cloudflare-email-worker.js`. Point a
+    catch-all or sub-addressing rule (e.g. `trips+*@yourdomain.com`) at the Worker and set
+    `TRIPV_INBOUND_URL` and `INBOUND_EMAIL_SECRET` as Worker secrets.
+  - For local dev against a real forwarded email, expose your dev server temporarily with
+    a Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:5000`), or export a
+    message as `.eml` from your mail client and run `uv run tripv-server ingest-eml`.
+  - Returning `5xx` from the webhook lets the Worker reject temporarily so upstream SMTP
+    retries automatically; you can also configure `BACKUP_FORWARD_TO` in the Worker to
+    keep an archive copy in your normal inbox.
+- **Alternative — Postmark Inbound**:
+  - If you prefer a managed inbound webhook without maintaining a Worker, Postmark's
+    Inbound stream gives you a dashboard, automatic webhook retries, and pre-parsed JSON +
+    attachments. The trade-off is cost at higher volume and slightly less raw `.eml`
+    fidelity than Cloudflare Workers.
+- **Building dedicated parsers over time**:
+  - Every AI-parsed or failed email is archived in `data/emails/` and flagged with
+    `needs_dedicated_parser = 1`. Periodically check `GET /api/v1/emails?needs_dedicated_parser=true`
+    to see which `sender_domain` values show up most often.
+  - **High-leverage first parser**: many major airlines, hotels, and OTAs (Booking.com,
+    United, Delta, British Airways, etc.) embed **Schema.org JSON-LD**
+    (`<script type="application/ld+json">` with `@type: "FlightReservation"` or
+    `"LodgingReservation"`) or `.ics` attachments inside confirmation emails. A single
+    Schema.org JSON-LD parser in `server/parsers/` can cover dozens of providers before
+    you need vendor-specific HTML scrapers.
+  - Once you register a new `EmailParser` on `DEFAULT_REGISTRY` in
+    `server/parsers/__init__.py`, run `uv run tripv-server reparse-emails --domain <domain>`
+    to verify it against your archived real emails and clear the flag.
+
+### Flight status providers: FlightAware AeroAPI & AeroDataBox
+
+Both **FlightAware AeroAPI v4** (`flightaware`) and **AeroDataBox via RapidAPI** (`aerodatabox`)
+are built in and implement `FlightStatusProvider` in `server/services/flights.py`:
+
+- **FlightAware AeroAPI v4** (`FLIGHTAWARE_API_KEY`):
+  - Strongest all-around coverage: scheduled/estimated/actual gate-to-gate (`out`/`in`)
+    times, origin & destination terminals and gates, baggage claim carousels,
+    delays/cancellations/diversions, and aircraft registration (for bridging into
+    `adsb.lol` via `AdsbLolLiveTracker`).
+- **AeroDataBox via RapidAPI** (`AERODATABOX_RAPIDAPI_KEY`):
+  - Budget-friendly alternate provider via RapidAPI (`aerodatabox.p.rapidapi.com`) with
+    flight schedules, live status, terminals, gates, baggage belts, aircraft model/reg,
+    and computed delays. Explicitly disables optional add-on flags (`withFlightPlan=false`,
+    `withAircraftImage=false`, `withLocation=false`) to avoid extra billing multipliers.
+- **Usage tracking, limits & cost controls**:
+  - Every live lookup (and limit-blocked attempt) for both providers is logged in
+    `flight_provider_usage` with billable units, estimated USD cost, HTTP status, and any
+    upstream RapidAPI rate-limit headers.
+  - Configure daily/monthly limits per provider (`FLIGHTAWARE_DAILY_LIMIT`,
+    `FLIGHTAWARE_MONTHLY_LIMIT`, `AERODATABOX_DAILY_LIMIT`, `AERODATABOX_MONTHLY_LIMIT`)
+    and optional refresh cooldown (`FLIGHT_MIN_REFRESH_INTERVAL_SEC`).
+  - When `fallback_on_limit` is enabled and no explicit override is active, hitting a
+    provider's limit (or leaving it unconfigured) automatically falls back to the alternate
+    provider; cached reads also reuse existing records across providers to avoid duplicate spend.
+- **Default provider & dev/admin overrides**:
+  - Set the default via `FLIGHT_PROVIDER_DEFAULT` in `.env` or at runtime via
+    `PUT /api/v1/flights/settings` / `uv run tripv-server flight-settings --default aerodatabox`.
+  - Admin/dev users (`is_admin=1` or listed in `TRIPV_ADMIN_EMAILS`) can set a global
+    override (`provider_override` via `/api/v1/flights/settings`, `FLIGHT_PROVIDER_OVERRIDE`,
+    or `flight-settings --override flightaware`), pass a per-request override
+    (`GET /api/v1/flights/KL1395?date=2026-09-05&provider=aerodatabox&refresh=1`), force
+    past refresh cooldown (`&force=1`), and inspect usage/limits at
+    `GET /api/v1/flights/usage` (or `uv run tripv-server flight-usage`).
+
 ## Files
 
 ```
@@ -183,6 +462,28 @@ js/world-land.js   simplified world coastline data (Mercator, 4000-unit space),
 tools/build-world-land.mjs
                    regenerates js/world-land.js from a Natural Earth GeoJSON file
                    (see the header comment for usage and the data source URL)
+tools/cloudflare-email-worker.js
+                   starter Cloudflare Email Worker for forwarding raw RFC 822 emails
+                   to POST /api/v1/inbound/email
+
+pyproject.toml     uv project config (minimal deps: flask; dev: pytest)
+.env.example       documented environment variables for the backend server
+server/
+  app.py           Flask app factory, health endpoint, static frontend serving
+  cli.py           `tripv-server` CLI (serve, init-db, create-user, sync-airports,
+                   ingest-eml, reparse-emails)
+  config.py        settings + stdlib .env loader
+  db.py            raw sqlite3 connection helper (WAL, FK) & migration runner
+  auth.py          password hashing, opaque Bearer tokens, trip access helpers
+  migrations/      numbered SQLite schema migrations (001_initial.sql)
+  routes/          REST API blueprints (auth, trips, shares, emails, attachments,
+                   journals, saved_places, airports, flights, geo)
+  parsers/         RFC 822 MIME + .ics extractor, pluggable EmailParser registry,
+                   and OpenRouter AI fallback parser
+  services/        normalized trip_store, reconciliation engine, blob storage,
+                   OurAirports sync, Google geo cache, FlightAware / adsb.lol clients
+tests/             pytest suite covering sync, sharing, reconciliation, email
+                   pipeline, journals, saved places, airports, and flight tracking
 ```
 
 ## Bugs fixed while generalizing
