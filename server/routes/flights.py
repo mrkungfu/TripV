@@ -8,6 +8,8 @@ from flask import Blueprint, current_app, g, jsonify, request
 
 from server.auth import get_trip_access, require_admin, require_auth
 from server.db import get_db, rows_to_dicts
+from server.routes.geo import geo_service
+from server.services.airports import lookup_airport
 from server.services.flights import (
     VALID_FLIGHT_PROVIDERS,
     FlightSettingsValidationError,
@@ -18,6 +20,7 @@ from server.services.flights import (
     reset_flight_settings,
     update_flight_settings,
 )
+from server.services.travel import flight_itinerary, zone_at
 
 bp = Blueprint("flights", __name__, url_prefix="/api/v1")
 
@@ -33,7 +36,16 @@ def _get_providers():
         s,
         custom_provider=custom_single,
         custom_providers=custom_map,
+        airport_zone=_airport_zone,
     )
+
+
+def _airport_zone(code: str) -> str | None:
+    conn = get_db()
+    airport = lookup_airport(conn, code)
+    if not airport or airport["latitude_deg"] is None:
+        return None
+    return zone_at(conn, geo_service(), airport["latitude_deg"], airport["longitude_deg"])
 
 
 def _settings_response_payload(conn, settings) -> dict:
@@ -125,7 +137,10 @@ def get_flights_usage():
 @bp.get("/flights/<ident>")
 @require_auth
 def get_flight_status(ident: str):
-    """Fetch cached or live flight status (times, gates, terminals, baggage claim)."""
+    """Fetch cached or live flight status (times, gates, terminals, baggage claim).
+
+    ``itinerary=1`` adds what a new trip leg needs: local times, both airports and their cities.
+    """
     flight_date = (request.args.get("date") or "").strip()
     if not _DATE_RE.match(flight_date):
         return jsonify({"error": "invalid_date", "message": "Query param 'date' (YYYY-MM-DD) is required."}), 400
@@ -206,6 +221,8 @@ def get_flight_status(ident: str):
         providers=providers,
         fallback_default_provider=fallback_default,
     )
+    if status_code == 200 and request.args.get("itinerary", "0").lower() in ("1", "true", "yes"):
+        payload["itinerary"] = flight_itinerary(conn, geo_service(), payload["flight"]["id"])
     return jsonify(payload), status_code
 
 

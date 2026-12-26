@@ -7,7 +7,7 @@
 const cfgText=$('#cfgText'), out=$('#out'), nameInp=$('#tripName'), savedSel=$('#savedSel'), statusEl=$('#status');
 
 const NEW_TEMPLATE={
-  title:"My new trip",
+  title:NEW_TITLE,
   places:{
     hom:{n:"Home",r:"",cc:"USA",lat:40.7128,lon:-74.006,off:-240},
     dst:{n:"Destination",r:"",cc:"Somewhere",lat:48.8566,lon:2.3522,off:120}
@@ -87,6 +87,24 @@ function refreshSaved(selected){
   savedSel.value=selected||'';
   if(savedSel.selectedIndex<0) savedSel.value='';
 }
+/* the saved trip in the textarea: its name, stored config, and text as loaded (to notice unsaved typing) */
+let loaded={name:'',json:'',text:''};
+function markLoaded(name,cfg){
+  loaded={name, json:JSON.stringify(cfg), text:cfgText.value};
+  TripSync.opened(name);
+}
+/* the library changed underneath this page (sync, or another tab) */
+function libraryChanged(notes){
+  if(notes.length) flashStatus(notes.join(' '));
+  refreshSaved(savedSel.value);
+  const cfg=loaded.name && TripStore.get(loaded.name);
+  if(!cfg) return;
+  if(JSON.stringify(cfg)===loaded.json){ TripSync.opened(loaded.name); return; }
+  if(cfgText.value!==loaded.text) return;   // unsaved typing: saving it keeps both versions (see trip-sync.js)
+  setEditorConfig(cfg);
+  markLoaded(loaded.name,cfg);
+  runValidation(false);
+}
 function setEditorConfig(cfg,name){
   cfgText.value=JSON.stringify(cfg,null,2);
   if(name!=null) nameInp.value=name;
@@ -100,8 +118,11 @@ function saveCurrent(){
     nameInp.focus();
     return null;
   }
-  TripStore.save(name,raw);
+  const before=JSON.stringify(raw);
+  TripStore.save(name,raw);   // fills in missing ids and a draft's title
+  if(JSON.stringify(raw)!==before) setEditorConfig(raw);
   TripStore.setActive(name);
+  markLoaded(name,raw);
   refreshSaved(name);
   flashStatus('Saved "'+name+'" · it is now the active trip in the viewer.');
   return name;
@@ -119,6 +140,7 @@ savedSel.addEventListener('change',()=>{
   const cfg=TripStore.get(n);
   if(!cfg){ refreshSaved(); return; }
   setEditorConfig(cfg,n);
+  markLoaded(n,cfg);
   runValidation(true);
   flashStatus('Loaded "'+n+'".');
 });
@@ -136,7 +158,10 @@ $('#btnDemo').onclick=()=>{
 $('#btnDelete').onclick=()=>{
   const n=savedSel.value;
   if(!n){ flashStatus('Select a saved trip to delete.'); return; }
-  if(!confirm('Delete saved trip "'+n+'" from this browser? This cannot be undone.')) return;
+  const l=TripSync.link(n);
+  if(!confirm(!l? 'Delete saved trip "'+n+'" from this browser? This cannot be undone.' :
+    l.role==='owner'? 'Delete "'+n+'" from your account and all your devices? This cannot be undone.' :
+    'Remove "'+n+'" from this browser? It was shared with you, so the owner keeps it.')) return;
   TripStore.remove(n);
   refreshSaved();
   flashStatus('Deleted "'+n+'".');
@@ -213,9 +238,11 @@ $('#btnConvert').onclick=()=>{
   refreshSaved(active);
   if(active && TripStore.get(active)){
     setEditorConfig(TripStore.get(active),active);
+    markLoaded(active,TripStore.get(active));
     runValidation(false);
   } else {
     setEditorConfig(DEMO_TRIP,'');
-    showMessages([{cls:'info',html:'This is the bundled demo trip. Edit it (or hit <b>New</b> / paste your own), give it a name, and <b>Save &amp; view</b>. Trips never leave this browser unless you export them.'}]);
+    showMessages([{cls:'info',html:'This is the bundled demo trip. Edit it (or hit <b>New</b> / paste your own), give it a name, and <b>Save &amp; view</b>. Trips stay in this browser unless you export them or sign in to sync.'}]);
   }
+  TripSync.init(libraryChanged);
 })();

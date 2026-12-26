@@ -78,6 +78,10 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
 }
 .editbtn:hover{color:#fff;border-color:#3a4b78}
 .editbtn svg{width:11px;height:11px}
+.editbtn[hidden]{display:none}
+.sync-dot{width:7px;height:7px;border-radius:50%;flex:none;display:inline-block;background:#3ecf8e}
+.sync-dot.out{background:#6d7c9c}.sync-dot.syncing{background:#7dd3fc}.sync-dot.offline{background:#ffb020}.sync-dot.problem{background:#fb7185}
+.acct-status .sync-dot{margin-right:7px}
 .stats{grid-area:stats;justify-self:end;max-width:100%;display:flex;gap:8px;flex-wrap:nowrap;min-width:0;overflow-x:auto;scrollbar-width:none}
 .stats::-webkit-scrollbar{display:none}
 .stat{
@@ -479,12 +483,12 @@ body.sheet-open{overflow:hidden}
 }
 .sc-head::before{content:'';position:absolute;left:0;right:0;top:0;height:3px;background:var(--c)}
 .sc-head .grab{display:none}
-.sc-head .kick{display:flex;align-items:center;gap:10px;margin-bottom:9px}
+.sc-head .kick{display:flex;align-items:center;gap:10px;margin-bottom:9px;min-width:0}
 .sc-head .badge{display:inline-flex;align-items:center;gap:6px;font-size:10.5px;font-weight:650;letter-spacing:.09em;text-transform:uppercase;
-  color:var(--c);background:var(--c2);padding:3px 9px 3px 7px;border-radius:20px}
+  color:var(--c);background:var(--c2);padding:3px 9px 3px 7px;border-radius:20px;white-space:nowrap;flex:none}
 .sc-head .badge svg{width:13px;height:13px}
-.sc-head .daylbl{font-size:11.5px;color:var(--txt-faint);letter-spacing:.03em}
-.sc-head .x{margin-left:auto;width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+.sc-head .daylbl{font-size:11.5px;color:var(--txt-faint);letter-spacing:.03em;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sc-head .x{margin-left:auto;flex:none;width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;
   color:var(--txt-dim);background:rgba(255,255,255,.06)}
 .sc-head .x:hover{color:#fff;background:rgba(255,255,255,.12)}
 .sc-head .x svg{width:16px;height:16px}
@@ -558,7 +562,7 @@ body.sheet-open{overflow:hidden}
 .sc-notes h4{margin:0 0 6px;font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--txt-faint);font-weight:600}
 .sc-notes p{margin:0;white-space:pre-wrap;font-size:13px;color:var(--txt-dim);line-height:1.6;overflow-wrap:anywhere}
 
-.sc-foot{display:flex;align-items:center;gap:8px;padding:12px 14px;border-top:1px solid var(--line-soft);background:rgba(255,255,255,.02);flex:none}
+.sc-foot{display:flex;align-items:center;gap:8px;padding:12px 18px;border-top:1px solid var(--line-soft);background:rgba(255,255,255,.02);flex:none}
 .sc-foot .sp{flex:1}
 .sc-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:40px;padding:0 15px;border-radius:12px;font-size:13.5px;font-weight:620;
   text-decoration:none;border:1px solid var(--line);color:var(--txt);background:rgba(255,255,255,.05)}
@@ -570,12 +574,22 @@ body.sheet-open{overflow:hidden}
 .sc-btn.danger{color:#fda4af;border-color:rgba(251,113,133,.35)}
 .sc-btn.danger:hover{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.6)}
 
-.sc-form{display:grid;grid-template-columns:1fr 1fr;gap:11px 12px}
+/* the add form keeps one size, so its tabs and buttons stay put when switching kind */
+.sheet-card:has(.sc-kinds){height:min(740px,100%)}
+.sc-form{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
 .sc-form .fld{display:flex;flex-direction:column;gap:4px;min-width:0}
 .sc-form .fld.full{grid-column:1/-1}
-.sc-form .fld>span{font-size:10px;letter-spacing:.09em;text-transform:uppercase;color:var(--txt-faint)}
+.sc-form .fld>span{display:flex;justify-content:space-between;gap:8px;font-size:10px;line-height:14px;letter-spacing:.09em;text-transform:uppercase;color:var(--txt-faint)}
+.sc-form .tz{font-style:normal;letter-spacing:.03em;white-space:nowrap}
 .sc-form input,.sc-form textarea,.sc-form select{width:100%;background:rgba(255,255,255,.045);border:1px solid var(--line);border-radius:9px;padding:8px 10px;
   color:var(--txt);font:inherit;font-size:13.5px;color-scheme:dark;resize:vertical}
+/* browsers size text, date and select boxes differently: give every one-line control the same box */
+.sc-form input,.sc-form select,.sc-look .sc-btn{height:40px;margin:0}
+.sc-form input,.sc-form select{-webkit-appearance:none;appearance:none;padding-top:0;padding-bottom:0}
+.sc-form input::-webkit-date-and-time-value{text-align:left}
+.sc-form select{padding-right:30px;text-overflow:ellipsis;cursor:pointer;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239dabc9' stroke-width='2.4'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 10px center;background-size:13px}
 .sc-form select option{background:var(--panel-2)}
 .sc-form input:focus,.sc-form textarea:focus,.sc-form select:focus{outline:none;border-color:var(--c);box-shadow:0 0 0 3px var(--c2)}
 .sc-kinds{grid-column:1/-1;display:flex;gap:3px;background:rgba(255,255,255,.04);border:1px solid var(--line-soft);border-radius:11px;padding:3px}
@@ -583,9 +597,31 @@ body.sheet-open{overflow:hidden}
 .sc-kinds button svg{width:14px;height:14px;flex:none}
 .sc-kinds button:hover{color:var(--txt)}
 .sc-kinds button.on{background:var(--c2);color:#fff;box-shadow:inset 0 0 0 1px var(--c)}
-.sc-form .dtwrap{display:flex;align-items:center;gap:6px}
-.sc-form .dtwrap input{flex:1;min-width:0}
-.sc-form .tz{font-size:10.5px;color:var(--txt-faint);white-space:nowrap}
+.sc-kinds button:focus-visible,.sc-btn:focus-visible{outline:2px solid var(--c);outline-offset:2px}
+/* lookups: a box with its button, results to pick from, and what was found */
+.sc-look .lk-row{display:flex;gap:8px}
+.sc-look .lk-row input{flex:1 1 0;min-width:0}
+.sc-look .lk-row input[type=date]{flex:0 0 142px}
+.sc-look .sc-btn{width:88px;padding:0;font-size:13px;border-radius:9px;flex:none}
+.sc-look .sc-btn:disabled,.sc-pick button:disabled{opacity:.55;cursor:default}
+.lk-note{font-size:12px;line-height:1.45;color:var(--txt-faint);padding:2px 1px}
+.lk-note.ok{color:#a7f3d0}
+.lk-note.warn{color:#fde8b8}
+.sc-pick{grid-column:1/-1;display:grid;gap:8px;padding:10px;border:1px solid var(--line);border-radius:11px;background:rgba(255,255,255,.025)}
+.sc-pick.bare{padding:0;border:none;background:none}
+.sc-pick.man{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.sc-pick.man>.lk-note,.sc-pick.man>.pk-foot{grid-column:1/-1}
+.pk-list{display:flex;flex-direction:column;gap:3px}
+.pk-row{display:flex;flex-direction:column;text-align:left;padding:7px 10px;border-radius:9px;background:rgba(255,255,255,.045);min-width:0}
+.pk-row:hover,.pk-row:focus-visible{background:var(--c2);outline:none}
+.pk-row b{font-size:13px;font-weight:620;overflow-wrap:anywhere}
+.pk-row span{font-size:11.5px;color:var(--txt-dim);overflow-wrap:anywhere}
+.pk-foot{display:flex;gap:14px;font-size:12px}
+.pk-foot button{color:var(--note);padding:3px 0}
+.pk-foot button:hover{text-decoration:underline}
+.pk-chips>div{display:flex;flex-wrap:wrap;gap:6px}
+.pk-chips button{padding:5px 11px;border-radius:20px;font-size:12.5px;background:var(--c2);box-shadow:inset 0 0 0 1px var(--c)}
+.pk-chips i{font-style:normal;color:var(--txt-dim);font-size:11px}
 .sc-err{grid-column:1/-1;background:rgba(251,113,133,.1);border:1px solid rgba(251,113,133,.35);color:#fecdd3;border-radius:10px;padding:9px 11px;font-size:12.5px}
 .sc-formnote{grid-column:1/-1;margin:2px 0 0;font-size:11.5px;color:var(--txt-faint)}
 .sc-formnote a{color:var(--note)}
@@ -606,7 +642,13 @@ body.sheet-open{overflow:hidden}
   .route-blk .code{font-size:30px}
   .route-blk .code.long{font-size:18px}
   .sc-foot{padding-bottom:calc(12px + env(safe-area-inset-bottom))}
-  .sc-form{grid-template-columns:1fr}
+  .sheet-card:has(.sc-kinds){height:92vh;height:92dvh}
+  .sc-form{grid-template-columns:minmax(0,1fr)}
+  .sc-kinds button{font-size:11.5px;gap:4px}
+  .sc-kinds button svg{display:none}
+  .sc-look .lk-row:has([type=date]){flex-wrap:wrap}
+  .sc-look .lk-row:has([type=date]) input[type=text]{flex-basis:100%}
+  .sc-look .lk-row input[type=date]{flex:1 1 0}
   .toast{bottom:calc(20px + env(safe-area-inset-bottom))}
 }
 .sc-head{touch-action:none}
@@ -672,6 +714,8 @@ body.sheet-open{overflow:hidden}
 }
 /* five tabs don't fit side by side with their icons on a phone: stack icon over label */
 @media (max-width:520px){
+  #acctBtn{padding:7px 9px}
+  #acctBtn .lbl{display:none}
   .transport .tabs button{flex-direction:column;gap:2px;padding:5px 2px 4px;font-size:11px;line-height:1.2}
   .transport .tabs button svg{width:17px;height:17px;flex:none}
 }
@@ -697,6 +741,7 @@ body.sheet-open{overflow:hidden}
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
           Edit
         </a>
+        <button type="button" class="editbtn" id="acctBtn" hidden></button>
       </h1>
       <div class="sub" id="brandSub">—</div>
     </div>
@@ -888,6 +933,8 @@ body.sheet-open{overflow:hidden}
 <script src="js/world-land.js"></script>
 <script src="js/trip-core.js"></script>
 <script src="js/demo-trip.js"></script>
+<script src="js/trip-sync.js"></script>
+<script src="js/places.js"></script>
 <script src="js/item-card.js"></script>
 <script src="js/viewer.js"></script>
 </body>

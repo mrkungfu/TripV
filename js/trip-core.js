@@ -355,6 +355,25 @@ function validateTrip(raw){
   return {errors, warnings, model};
 }
 
+/* write the default ids (L1, S2, …) into the entries that have none, so an item keeps its id when
+   others are added or removed around it; returns whether anything changed */
+function assignIds(cfg){
+  let changed=false;
+  [['legs','L'],['stays','S'],['events','E']].forEach(([coll,prefix])=>{
+    const arr=(Array.isArray(cfg[coll])?cfg[coll]:[]), seen=new Set();
+    const used=new Set(arr.filter(x=>x&&x.id).map(x=>String(x.id)));
+    arr.forEach((x,i)=>{
+      if(!x || typeof x!=='object') return;
+      if(!x.id || seen.has(String(x.id))){
+        let n=i+1; while(used.has(prefix+n)) n++;
+        x.id=prefix+n; used.add(x.id); changed=true;
+      }
+      seen.add(String(x.id));
+    });
+  });
+  return changed;
+}
+
 /* accept strict JSON first, then a relaxed JS object literal (handy when
    pasting data straight out of an old <script> block) */
 function parseTripConfigText(text){
@@ -370,13 +389,29 @@ function parseTripConfigText(text){
 /* ============================================================
    Trip library (localStorage)
    ============================================================ */
+/* titles a draft starts with; saving the trip replaces them with the name it is saved under */
+const IMPORT_TITLE='Imported trip (rename me)', NEW_TITLE='My new trip';
+const isDraftTitle=t=>!t || t===IMPORT_TITLE || t===NEW_TITLE;
 const TripStore={
   KEY:'tripviz.trips', ACTIVE:'tripviz.active',
   _all(){ try{ return JSON.parse(localStorage.getItem(this.KEY))||{}; }catch(e){ return {}; } },
   names(){ return Object.keys(this._all()).sort((a,b)=>a.localeCompare(b)); },
   get(name){ return this._all()[name]||null; },
-  save(name,cfg){ const a=this._all(); a[name]=cfg; localStorage.setItem(this.KEY,JSON.stringify(a)); },
+  onChange:null,   // set by trip-sync.js: called with ('save',name,isNew) and ('remove',name)
+  save(name,cfg){
+    const isNew=!this.get(name);
+    assignIds(cfg);
+    if(isDraftTitle(cfg.title)) cfg.title=name;
+    this.put(name,cfg);
+    if(this.onChange) this.onChange('save',name,isNew);
+  },
   remove(name){
+    this.drop(name);
+    if(this.onChange) this.onChange('remove',name);
+  },
+  /* the same without telling the sync layer, for changes that come from it */
+  put(name,cfg){ const a=this._all(); a[name]=cfg; localStorage.setItem(this.KEY,JSON.stringify(a)); },
+  drop(name){
     const a=this._all(); delete a[name]; localStorage.setItem(this.KEY,JSON.stringify(a));
     if(this.active()===name) localStorage.removeItem(this.ACTIVE);
   },
@@ -1112,6 +1147,6 @@ function parseItineraryText(text){
   if(unknownTz.size) report.push('Unknown timezone label'+(unknownTz.size===1?'':'s')+': '+[...unknownTz].join(', ')+' — those times fell back to the place\'s UTC offset; double-check them.');
   if(unknownPlaces.size) report.push('No coordinates known for: '+[...unknownPlaces].join(' · ')+'. Added with lat/lon 0,0 — fill them in or the map will draw them off the coast of West Africa.');
 
-  const cfg={ title:'Imported trip (rename me)', places, legs, stays, events };
+  const cfg={ title:IMPORT_TITLE, places, legs, stays, events };
   return {config:cfg, report};
 }

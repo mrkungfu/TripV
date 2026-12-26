@@ -1114,6 +1114,8 @@ function buildScrubMarks(){
 /* ============================================================
    7.  Header (title + stats)
    ============================================================ */
+/* what the trip is called: the name it is saved under, else its own title */
+function tripName(){ return curName.startsWith('__')? (isDraftTitle(M.title)?'Untitled trip':M.title) : curName; }
 function buildHeader(){
   const km=M.LEGS.reduce((s,l)=>s+l.km,0);
   const countries=new Set(M.placeKeys.map(k=>M.PLACES[k].cc||'?')).size;
@@ -1132,9 +1134,9 @@ function buildHeader(){
   $('#statsPop').innerHTML='<div class="sp-sum">'+places+' place'+(places===1?'':'s')+' in '+countries+' countr'+(countries===1?'y':'ies')+
     ' · '+rows[3][0]+' km travelled</div><div class="sp-grid">'+rows.map(r=>'<div class="stat">'+stat(r)+'</div>').join('')+'</div>';
   setStatsPop(false);
-  $('#tripSel').title=M.title+' — switch between trips saved in this browser';
+  $('#tripSel').title=tripName()+' — switch between trips saved in this browser';
   $('#brandSub').textContent=fmt(M.T0,M.originOff,'D')+'  →  '+fmt(M.T1,M.originOff,'D');
-  document.title=M.title+' · Trip visualizer';
+  document.title=tripName()+' · Trip visualizer';
 }
 
 // narrow screens only show the days pill in the header; it opens a card with the rest of the stats
@@ -1206,20 +1208,41 @@ function populateTripSel(value){
   if(sel.selectedIndex<0) sel.value='__demo';
 }
 function loadByName(name){
-  if(name==='__demo'){ TripStore.setActive(''); loadTrip(DEMO_TRIP); curName='__demo'; return; }
+  if(name==='__demo'){ TripStore.setActive(''); curName='__demo'; loadTrip(DEMO_TRIP); return; }
   const cfg=TripStore.get(name);
   try{
     if(!cfg) throw new Error('Trip "'+name+'" was not found in this browser.');
-    loadTrip(cfg);
     curName=name;
+    loadTrip(cfg);
     TripStore.setActive(name);
+    TripSync.opened(name);
   }catch(err){
     alert('Could not load "'+name+'": '+err.message+'\n\nFalling back to the demo trip. Open the editor to fix it.');
     populateTripSel('__demo');
-    loadTrip(DEMO_TRIP);
     curName='__demo';
+    loadTrip(DEMO_TRIP);
     TripStore.setActive('');
   }
+}
+
+/* the library changed underneath this page (sync, or another tab): show the stored copy */
+function libraryChanged(notes){
+  if(notes.length) toast(notes.join(' '),7000);
+  const editing=cardEditing||!!cardNew;
+  if(curName==='__dropped'){
+    const opt=$('#tripSel option[value="__dropped"]');
+    populateTripSel('__demo');
+    if(opt){ $('#tripSel').appendChild(opt); $('#tripSel').value='__dropped'; }
+    return;
+  }
+  const cfg=curName==='__demo'? null : TripStore.get(curName);
+  if(curName!=='__demo' && !cfg && !editing) loadByName('__demo');
+  populateTripSel(curName);
+  if(!cfg) return;
+  if(JSON.stringify(cfg)===JSON.stringify(curCfg)){ TripSync.opened(curName); return; }
+  if(editing) return;   // saving the open form keeps both versions (see trip-sync.js)
+  try{ loadTrip(cfg,{keep:true}); TripSync.opened(curName); }
+  catch(e){ loadByName(curName); }
 }
 
 /* ============================================================
@@ -1509,8 +1532,9 @@ function bindUI(){
     rd.onload=()=>{
       try{
         const cfg=parseTripConfigText(rd.result);
-        loadTrip(cfg);
+        buildModel(cfg);   // throws on a broken config, before anything changes
         curName='__dropped';
+        loadTrip(cfg);
         const sel=$('#tripSel');
         let opt=$('#tripSel option[value="__dropped"]');
         if(!opt){ opt=document.createElement('option'); opt.value='__dropped'; sel.appendChild(opt); }
@@ -1572,4 +1596,5 @@ bindUI();
     if(document.hidden) return;
     refreshLive(); if(M) syncListStatus(); scheduleLiveTick();
   });
+  TripSync.init(libraryChanged);
 })();

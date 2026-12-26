@@ -43,6 +43,10 @@ a{color:#7dd3fc}
 .btn.primary:hover{filter:brightness(1.07);color:#1a1206}
 .btn.danger:hover{color:var(--err);border-color:var(--err)}
 .btn svg{width:13px;height:13px}
+.btn[hidden]{display:none}
+.sync-dot{width:7px;height:7px;border-radius:50%;flex:none;display:inline-block;background:#3ecf8e}
+.sync-dot.out{background:#6d7c9c}.sync-dot.syncing{background:#7dd3fc}.sync-dot.offline{background:#ffb020}.sync-dot.problem{background:#fb7185}
+.acct-status .sync-dot{margin-right:7px}
 select,input[type=text]{
   background:rgba(255,255,255,.05);border:1px solid var(--line-soft);color:var(--txt);
   border-radius:9px;padding:7px 9px;font:inherit;font-size:12.5px
@@ -119,9 +123,10 @@ textarea::placeholder{color:#4c5a7c}
         <svg viewBox="0 0 24 24" fill="none" stroke="#f7b955" stroke-width="1.8"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
         Trip editor
       </h1>
-      <div class="sub">Build or edit a trip config, then view it. Everything is stored only in this browser.</div>
+      <div class="sub">Build or edit a trip config, then view it. Trips are saved in this browser, and in your account if you sign in.</div>
     </div>
     <div class="spacer"></div>
+    <button type="button" class="btn" id="acctBtn" hidden></button>
     <a class="btn" href="index.html">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 3 3 5.5v15L9 18l6 3 6-2.5v-15L15 6 9 3z"/><path d="M9 3v15M15 6v15"/></svg>
       Open viewer
@@ -239,7 +244,7 @@ PHX to DTW / Departs: Jul 29, 2026 11:30am / Check-in: Jul 30, 2026 3:00pm)"></t
             <tr><td><code>lat</code>, <code>lon</code></td><td><i>optional</i> exact pin (defaults to the place); shows when zoomed to street level</td></tr>
             <tr><td><code>phone</code>, <code>conf</code></td><td><i>optional</i> front-desk number and confirmation number — tap to copy / call on the item card</td></tr>
             <tr><td><code>warn</code></td><td><i>optional</i> watch-out text</td></tr>
-            <tr><td><code>det</code></td><td><i>optional</i> details — door codes, check-in instructions, and so on. Stored only in your browser, but remember anything you publish is visible to whoever can open the page.</td></tr>
+            <tr><td><code>det</code></td><td><i>optional</i> details — door codes, check-in instructions, and so on. Stored in your browser (and in your account if you sync), but remember anything you publish is visible to whoever can open the page.</td></tr>
           </table>
 
           <h2>events <span style="font-weight:400;color:var(--txt-faint)">— array of everything else</span></h2>
@@ -286,7 +291,7 @@ PHX to DTW / Departs: Jul 29, 2026 11:30am / Check-in: Jul 30, 2026 3:00pm)"></t
           <ul>
             <li>All times need an explicit UTC offset — that is what makes the timezone math work without a timezone database.</li>
             <li>Model an unbooked stretch as a leg with <code>"mode":"gap"</code> spanning the whole hole; it shows dashed on the map and feeds the "gaps" stat.</li>
-            <li>Trips are saved in this browser's localStorage. Use <b>Export file</b> for backups or to move a trip between devices.</li>
+            <li>Trips are saved in this browser's localStorage. Sign in (when the page is served by the backend) to sync them, or use <b>Export file</b> for backups and to move a trip between devices.</li>
           </ul>
         </div>
       </div>
@@ -304,6 +309,7 @@ PHX to DTW / Departs: Jul 29, 2026 11:30am / Check-in: Jul 30, 2026 3:00pm)"></t
 
 <script src="js/trip-core.js"></script>
 <script src="js/demo-trip.js"></script>
+<script src="js/trip-sync.js"></script>
 <script src="js/editor.js"></script>
 </body>
 </html>

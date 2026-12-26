@@ -6,6 +6,7 @@ from flask import Blueprint, jsonify, request
 
 from server.db import get_db
 from server.services.airports import lookup_airport, search_airports
+from server.services.travel import city_served
 
 bp = Blueprint("airports", __name__, url_prefix="/api/v1/airports")
 
@@ -18,7 +19,9 @@ def search():
     if not q:
         count = conn.execute("SELECT COUNT(*) FROM airports").fetchone()[0]
         return jsonify({"airports": [], "total_catalog_count": count})
-    return jsonify({"airports": search_airports(conn, q, limit=limit)})
+    scheduled = request.args.get("scheduled", "0").lower() in ("1", "true", "yes")
+    found = search_airports(conn, q, limit=limit, scheduled_only=scheduled)
+    return jsonify({"airports": [{**a, "city": city_served(a)} for a in found]})
 
 
 @bp.get("/<code>")
@@ -27,4 +30,4 @@ def get_by_code(code: str):
     airport = lookup_airport(conn, code)
     if not airport:
         return jsonify({"error": "not_found", "message": f"Airport '{code}' not found in local catalog."}), 404
-    return jsonify({"airport": airport})
+    return jsonify({"airport": {**airport, "city": city_served(airport)}})
