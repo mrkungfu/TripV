@@ -7,8 +7,10 @@ those configs.
 
 No build step required. You can use the frontend standalone as static files (data stays
 in your browser's `localStorage`), or run the optional Python + Flask + SQLite backend
-server (`server/`) for syncing, sharing, inbound email parsing, flight tracking,
-journals, and saved places:
+server (`server/`). With the server, the pages can sign in, sync trips between devices, and look
+up flights, airports, hotels and cities while you add items; sharing, inbound email parsing,
+live flight status, journals, and saved places are available through its API but don't have
+any UI yet:
 
 | Page | What it does |
 |---|---|
@@ -25,6 +27,29 @@ No trip data is baked into the pages. The bundled demo trip (`js/demo-trip.js`) 
 fictional. Your real trips live in your browser's `localStorage` (and in any files you
 export) — they are never embedded in the published HTML, so you can host the tool
 publicly without publishing your bookings, door codes or addresses.
+
+Trips leave the browser only if you sign in to an account on the backend server. Trips that
+were already in the browser stay there until you click **Upload to your account**; trips you
+save while signed in are uploaded automatically.
+
+## Accounts and sync
+
+When the pages are served by the backend, an account button appears next to **Edit** in the
+viewer and in the editor's header. On plain static hosting it stays hidden and nothing else
+changes.
+
+- **The browser copy is the working copy.** Saving never waits for the network. Changes sync
+  right after a save, when the page loads, when you come back to the tab, and when the
+  connection returns.
+- **Nothing is overwritten silently.** If a trip changed both here and elsewhere, the server's
+  version keeps the name and yours is saved next to it as "… (conflict copy)". Editing a trip
+  shared with you as view-only saves your version as "… (my copy)".
+- **Deleting** a trip you own deletes it from the account and your other devices. Removing a
+  trip someone shared with you only hides it in this browser.
+- **Signing out** removes synced trips from the browser. Trips that were never uploaded, or
+  have changes that didn't sync, stay.
+
+The sync code is `js/trip-sync.js`; its header comment describes the stored state.
 
 ## The config format
 
@@ -134,9 +159,34 @@ future undo only has to clear the flag. Default ids (`L3`, `S2`, …) come from 
 entry's position in its array, so deleting one item never renumbers the others. A trip's
 last remaining leg can't be deleted.
 
+## Adding items and cities
+
+The **+** button on the itinerary opens a form for an activity, stay, travel leg, note or city.
+Its lookups work out which cities are involved: a city the trip already has is selected, and any
+other is marked "(new)" and saved together with the item.
+
+- **Travel → Flight number or airports.** `DL 1070` plus a date fills in both cities, the local
+  times, terminals and aircraft. Two airport codes (`SEA NRT`) fill in the cities and title, and
+  you type the times. Entering a flight number in the itinerary's search box and pressing **+**
+  starts here too.
+- **Stay / Activity → Find** searches Google Maps for the name and fills in the address, phone,
+  map pin and city.
+- **+ Add a city…** in any place list, or the **City** tab, searches cities and airports. Cities
+  can also be entered by hand.
+
+| | Needs |
+|---|---|
+| Two airport codes, cities with an airport | the server with `sync-airports` run; without it, the airports and cities built into `js/trip-core.js` |
+| Any city, **Find**, exact UTC offsets | signing in, and `GOOGLE_MAPS_API_KEY` |
+| Flight numbers | signing in, and `FLIGHTAWARE_API_KEY` or `AERODATABOX_RAPIDAPI_KEY` |
+
+Without Google, a new city's UTC offset is an estimate and the form asks you to check it. A place
+has a single UTC offset, so if the clocks change between two visits the form points that out.
+
 ## How map locations are determined
 
-Nothing is geocoded — the map only ever draws coordinates that are in the config:
+The map only ever draws coordinates that are in the config. The add form's lookups (above) save
+the coordinates they find there; nothing is looked up when a trip is displayed:
 
 - **Places** are the anchor: every place needs an explicit `lat`/`lon` (decimal
   degrees), and those drive the city dots, the labels, and both ends of every leg.
@@ -184,9 +234,18 @@ app and a future native iOS app.
   losslessly to the viewer's JSON config format. Supports full-config sync and granular
   per-item CRUD, monotonic `version` + `ETag` (`If-Match` / `If-None-Match` → `304` /
   `409 Conflict`), and delta sync with deletion tombstones
-  (`GET /api/v1/trips?since=<iso>&include_deleted=1`).
+  (`GET /api/v1/trips?since=<iso>&include_deleted=1`; `since` is inclusive, so a trip can
+  be listed twice but never missed).
+  - A full-config `PUT` matches items by their `id`, so data the config doesn't show (gates,
+    door PINs, flight tracking, source emails) survives. Send `base_version` to be told about
+    conflicts: the `409` response includes the current `trip`.
+  - `POST /api/v1/trips` accepts a client-generated UUID as `id`, which makes retries safe:
+    repeating the request returns the existing trip. `name` is the trip's name in the library,
+    separate from its `title`.
 - **Multi-device auth**: Email/password registration and opaque per-device Bearer tokens
-  (SHA-256 hashed in SQLite, ideal for web and iOS Keychain). Each user automatically gets
+  (SHA-256 hashed in SQLite, ideal for scripts and iOS Keychain). Browsers send
+  `"session": true` to login/register and get the token as an `HttpOnly` cookie instead of in
+  the response; `GET /api/v1/auth/session` says who is signed in. Each user automatically gets
   a unique inbound forwarding email address (`trips+<token>@<INBOUND_EMAIL_DOMAIN>`).
 - **Trip sharing**: Share with another registered user (`viewer` or `editor`) or mint an
   unguessable share link (`GET /api/v1/shared/<token>`) with optional expiry and
@@ -223,13 +282,15 @@ app and a future native iOS app.
   coordinate enrichment of parsed flight legs.
 - **Google Maps Platform (cached)**: Geocoding, Places Text Search (New), and Time Zone
   API clients (`/api/v1/geo/{geocode,places,timezone}`) cached in SQLite (`geocode_cache`)
-  to minimize API spend.
+  to minimize API spend. `/api/v1/geo/cities?q=&at=` and `/api/v1/geo/airport/<code>?at=` build
+  on them to return cities with their UTC offset on that date.
 - **Flight status tracking**: Supports both **FlightAware AeroAPI v4** and **AeroDataBox
   via RapidAPI** (`/api/v1/flights/<ident>`) tracking scheduled/estimated/actual gate times,
   terminals, gates, baggage claim, delays, and aircraft registration—cached in
   `flight_tracking` with change-diff detection on refresh, per-provider daily/monthly usage
   & cost tracking (`flight_provider_usage`), automatic limit fallback, configurable default
-  and dev/admin overrides, plus a stub for future `adsb.lol` live aircraft lookups.
+  and dev/admin overrides, plus `&itinerary=1` to get the flight as an itinerary leg (cities and
+  local times), plus a stub for future `adsb.lol` live aircraft lookups.
 
 ### Setup, management & running
 
@@ -420,6 +481,8 @@ are built in and implement `FlightStatusProvider` in `server/services/flights.py
     times, origin & destination terminals and gates, baggage claim carousels,
     delays/cancellations/diversions, and aircraft registration (for bridging into
     `adsb.lol` via `AdsbLolLiveTracker`).
+  - Live data covers roughly 10 days back to 2 days ahead. Other dates use the published
+    schedules (3 months back to 1 year ahead), which have no gates or status.
 - **AeroDataBox via RapidAPI** (`AERODATABOX_RAPIDAPI_KEY`):
   - Budget-friendly alternate provider via RapidAPI (`aerodatabox.p.rapidapi.com`) with
     flight schedules, live status, terminals, gates, baggage belts, aircraft model/reg,
@@ -452,11 +515,13 @@ index.html         viewer page (markup + styles)
 editor.html        editor page (markup + styles + schema docs)
 js/viewer.js       viewer app — renders whatever config is loaded
 js/item-card.js    viewer's item detail card — per-type layouts, copy, directions,
-                   in-place editing
+                   in-place editing — and the form for adding items and cities
+js/places.js       lookups for that form: flights, airports, cities, hotels and sights
 js/editor.js       editor app — validation UI, trip library, text import
 js/trip-core.js    shared: helpers, schema normalization/validation, model
                    building, localStorage library, itinerary-text importer
 js/demo-trip.js    the fictional bundled demo trip
+js/trip-sync.js    shared: account button and dialog, syncing the library with the server
 js/world-land.js   simplified world coastline data (Mercator, 4000-unit space),
                    generated from Natural Earth land polygons (public domain)
 tools/build-world-land.mjs
@@ -475,13 +540,14 @@ server/
   config.py        settings + stdlib .env loader
   db.py            raw sqlite3 connection helper (WAL, FK) & migration runner
   auth.py          password hashing, opaque Bearer tokens, trip access helpers
-  migrations/      numbered SQLite schema migrations (001_initial.sql)
+  migrations/      numbered SQLite schema migrations (001_initial.sql, …)
   routes/          REST API blueprints (auth, trips, shares, emails, attachments,
                    journals, saved_places, airports, flights, geo)
   parsers/         RFC 822 MIME + .ics extractor, pluggable EmailParser registry,
                    and OpenRouter AI fallback parser
   services/        normalized trip_store, reconciliation engine, blob storage,
-                   OurAirports sync, Google geo cache, FlightAware / adsb.lol clients
+                   OurAirports sync, Google geo cache, FlightAware / adsb.lol clients,
+                   travel (flights and airports → cities and local times)
 tests/             pytest suite covering sync, sharing, reconciliation, email
                    pipeline, journals, saved places, airports, and flight tracking
 ```

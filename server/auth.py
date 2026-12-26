@@ -13,6 +13,10 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from server.db import get_db, new_id, row_to_dict, utc_now
 
 
+SESSION_COOKIE = "tripv_session"
+SESSION_DAYS = 180
+
+
 def hash_password(password: str) -> str:
     return generate_password_hash(password)
 
@@ -103,21 +107,29 @@ def issue_api_token(
     return raw_token, dict(row)
 
 
-def _extract_bearer_token() -> str | None:
+def _extract_token() -> str | None:
+    """The API token: a Bearer header (iOS, scripts), else the web app's HttpOnly session cookie."""
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
         tok = auth[7:].strip()
         if tok:
             return tok
-    return None
+    # Browsers attach the cookie by themselves, so writes must come from our own pages
+    # (on top of the cookie's SameSite=Lax).
+    if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("Sec-Fetch-Site") in (
+        "cross-site",
+        "same-site",
+    ):
+        return None
+    return request.cookies.get(SESSION_COOKIE) or None
 
 
 def authenticate_request() -> dict[str, Any] | None:
-    """Resolve current user from Bearer token, caching on flask.g."""
+    """Resolve current user from the Bearer token or session cookie, caching on flask.g."""
     if hasattr(g, "current_user"):
         return g.current_user
 
-    raw_token = _extract_bearer_token()
+    raw_token = _extract_token()
     if not raw_token:
         g.current_user = None
         g.current_token_id = None
@@ -170,7 +182,7 @@ def require_auth(fn: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         user = authenticate_request()
         if user is None:
-            return jsonify({"error": "authentication_required", "message": "Valid Bearer token required."}), 401
+            return jsonify({"error": "authentication_required", "message": "Sign in or send a valid Bearer token."}), 401
         return fn(*args, **kwargs)
 
     return wrapper
@@ -181,7 +193,7 @@ def require_admin(fn: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         user = authenticate_request()
         if user is None:
-            return jsonify({"error": "authentication_required", "message": "Valid Bearer token required."}), 401
+            return jsonify({"error": "authentication_required", "message": "Sign in or send a valid Bearer token."}), 401
         if not user.get("is_admin"):
             return jsonify({"error": "admin_required", "message": "Admin privileges required."}), 403
         return fn(*args, **kwargs)

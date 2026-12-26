@@ -13,7 +13,8 @@ import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from server.config import Settings
 from server.db import new_id, row_to_dict, rows_to_dicts, utc_now
@@ -27,6 +28,8 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 _ADB_SHORT_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(Z|[+-]\d{2}:?\d{2})$")
 _ADB_FULL_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})$")
+
+_DESIGNATOR_RE = re.compile(r"^([A-Z]{3}|[A-Z][A-Z0-9]|[0-9][A-Z])(\d{1,4})$")
 
 _ADB_DEPARTED_STATUSES = {"departed", "enroute", "approaching", "arrived", "diverted"}
 _ADB_ARRIVED_STATUSES = {"arrived"}
@@ -147,6 +150,10 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
     return dt
 
 
+def _iso_z(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _normalize_aerodatabox_time(value: Any) -> str | None:
     """Normalize AeroDataBox DateTimeContract ({utc, local}) or timestamp string to ISO-8601."""
     if isinstance(value, dict):
@@ -194,8 +201,10 @@ class FlightAwareAeroAPIProvider(FlightStatusProvider):
         api_key: str,
         base_url: str = "https://aeroapi.flightaware.com/aeroapi",
         timeout_sec: int = 20,
+        airport_zone: Callable[[str], str | None] | None = None,
     ) -> None:
         self.api_key = api_key
+        self.airport_zone = airport_zone
         self.base_url = base_url.rstrip("/")
         self.timeout_sec = timeout_sec
         self.last_call_meta: ProviderCallMeta | None = None
@@ -204,21 +213,11 @@ class FlightAwareAeroAPIProvider(FlightStatusProvider):
     def configured(self) -> bool:
         return bool(self.api_key)
 
-    def fetch_flight(self, ident: str, flight_date: str) -> FlightStatusRecord | None:
-        if not self.configured:
-            raise FlightProviderError("FLIGHTAWARE_API_KEY is not configured.")
-
-        self.last_call_meta = None
-        clean_ident = "".join(ident.split()).upper()
-        # Query a +/- 1 day UTC window around flight_date to avoid timezone boundary misses
-        dt = datetime.strptime(flight_date, "%Y-%m-%d")
-        start_iso = (dt - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z")
-        end_iso = (dt + timedelta(days=2)).strftime("%Y-%m-%dT00:00:00Z")
-
-        qs = urllib.parse.urlencode({"start": start_iso, "end": end_iso})
-        url = f"{self.base_url}/flights/{urllib.parse.quote(clean_ident)}?{qs}"
+    def _get(self, path: str, **params: str) -> dict[str, Any]:
+        """One billed AeroAPI request; a lookup that needs two counts both units."""
+        units = (self.last_call_meta.units if self.last_call_meta else 0) + 1
         req = urllib.request.Request(
-            url,
+            f"{self.base_url}{path}?{urllib.parse.urlencode(params)}",
             headers={
                 "x-apikey": self.api_key,
                 "Accept": "application/json",
@@ -227,21 +226,20 @@ class FlightAwareAeroAPIProvider(FlightStatusProvider):
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                status = getattr(resp, "status", 200)
                 rl_limit, rl_rem = _extract_ratelimit_headers(resp.headers)
                 self.last_call_meta = ProviderCallMeta(
-                    http_status=status,
-                    units=1,
+                    http_status=getattr(resp, "status", 200),
+                    units=units,
                     ratelimit_limit=rl_limit,
                     ratelimit_remaining=rl_rem,
                 )
-                data = json.loads(resp.read().decode("utf-8"))
+                return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")[:400]
             rl_limit, rl_rem = _extract_ratelimit_headers(exc.headers)
             self.last_call_meta = ProviderCallMeta(
                 http_status=exc.code,
-                units=1,
+                units=units,
                 ratelimit_limit=rl_limit,
                 ratelimit_remaining=rl_rem,
             )
@@ -254,17 +252,61 @@ class FlightAwareAeroAPIProvider(FlightStatusProvider):
         except urllib.error.URLError as exc:
             raise FlightProviderError(f"FlightAware network error: {exc.reason}") from exc
 
-        flights = data.get("flights") or []
-        if not flights:
-            return None
-
-        # Prefer the flight whose scheduled_out starts with flight_date; otherwise first match
-        chosen = flights[0]
+    def _pick_by_local_date(self, flights: list[dict[str, Any]], flight_date: str) -> dict[str, Any] | None:
+        """The flight leaving on ``flight_date`` by the clock at its origin (AeroAPI times are UTC)."""
         for fl in flights:
-            sched = str(fl.get("scheduled_out") or fl.get("scheduled_off") or "")
-            if sched.startswith(flight_date):
-                chosen = fl
-                break
+            out = _parse_iso_datetime(fl.get("scheduled_out") or fl.get("scheduled_off"))
+            if out is None:
+                continue
+            origin = fl.get("origin") or {}
+            zone = origin.get("timezone")
+            code = origin.get("code_iata") or origin.get("code")
+            if not zone and code and self.airport_zone:
+                zone = self.airport_zone(code)
+            try:
+                local = out.astimezone(ZoneInfo(zone)) if zone else out
+            except (KeyError, OSError, ValueError):
+                local = out
+            if local.strftime("%Y-%m-%d") == flight_date:
+                return fl
+        return None
+
+    def fetch_flight(self, ident: str, flight_date: str) -> FlightStatusRecord | None:
+        if not self.configured:
+            raise FlightProviderError("FLIGHTAWARE_API_KEY is not configured.")
+
+        self.last_call_meta = None
+        clean_ident = "".join(ident.split()).upper()
+        day = datetime.strptime(flight_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+
+        # /flights knows gates and delays but only from 10 days ago to 2 days ahead;
+        # /schedules has the published timetable from 3 months ago to a year ahead.
+        chosen = None
+        start = max(day - timedelta(days=1), now - timedelta(days=9, hours=23))
+        end = min(day + timedelta(days=2), now + timedelta(days=1, hours=23))
+        if start < end and day < now + timedelta(days=2):
+            data = self._get(f"/flights/{urllib.parse.quote(clean_ident)}", start=_iso_z(start), end=_iso_z(end))
+            chosen = self._pick_by_local_date(data.get("flights") or [], flight_date)
+        m = _DESIGNATOR_RE.match(clean_ident)
+        if chosen is None and m:
+            data = self._get(
+                f"/schedules/{(day - timedelta(days=1)):%Y-%m-%d}/{(day + timedelta(days=2)):%Y-%m-%d}",
+                airline=m.group(1),
+                flight_number=m.group(2),
+            )
+            rows = [
+                {
+                    **row,
+                    "status": "Scheduled",
+                    "origin": {"code": row.get("origin"), "code_iata": row.get("origin_iata")},
+                    "destination": {"code": row.get("destination"), "code_iata": row.get("destination_iata")},
+                }
+                for row in data.get("scheduled") or []
+            ]
+            chosen = self._pick_by_local_date(rows, flight_date)
+        if chosen is None:
+            return None
 
         origin = chosen.get("origin") or {}
         dest = chosen.get("destination") or {}
@@ -334,7 +376,15 @@ class AeroDataBoxRapidAPIProvider(FlightStatusProvider):
 
     def _choose_flight(self, flights: list[dict[str, Any]], flight_date: str) -> dict[str, Any]:
         # Prefer operating carrier matching departure date, then any flight matching departure date
-        date_matches = [fl for fl in flights if self._movement_date_matches(fl.get("departure") or {}, flight_date)]
+        def local_date(fl: dict[str, Any]) -> str:
+            dep = fl.get("departure") or {}
+            sched = dep.get("scheduledTime")
+            return str((sched.get("local") if isinstance(sched, dict) else dep.get("scheduledTimeLocal")) or "")[:10]
+
+        # An evening departure is already the next day in UTC, so the local date decides when it is known
+        date_matches = [fl for fl in flights if local_date(fl) == flight_date] or [
+            fl for fl in flights if self._movement_date_matches(fl.get("departure") or {}, flight_date)
+        ]
         if date_matches:
             for fl in date_matches:
                 if str(fl.get("codeshareStatus") or "").lower() == "isoperator":
@@ -1141,11 +1191,13 @@ def build_flight_providers(
     *,
     custom_provider: FlightStatusProvider | None = None,
     custom_providers: dict[str, FlightStatusProvider] | None = None,
+    airport_zone: Callable[[str], str | None] | None = None,
 ) -> dict[str, FlightStatusProvider]:
     providers: dict[str, FlightStatusProvider] = {
         PROVIDER_FLIGHTAWARE: FlightAwareAeroAPIProvider(
             api_key=settings.flightaware_api_key,
             base_url=settings.flightaware_base_url,
+            airport_zone=airport_zone,
         ),
         PROVIDER_AERODATABOX: AeroDataBoxRapidAPIProvider(
             rapidapi_key=settings.aerodatabox_rapidapi_key,

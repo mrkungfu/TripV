@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from typing import Any
 
 from flask import Blueprint, g, jsonify, make_response, request
@@ -29,6 +30,7 @@ from server.services.trip_store import (
     insert_event,
     insert_leg,
     insert_stay,
+    merge_trip_meta,
     replace_trip_contents,
 )
 
@@ -49,6 +51,7 @@ def _serialize_trip(
         "owner_id": row["owner_id"],
         "role": role,
         "slug": row["slug"],
+        "name": json.loads(row["meta_json"] or "{}").get("name") or row["title"],
         "title": row["title"],
         "start_date": row["start_date"],
         "end_date": row["end_date"],
@@ -68,10 +71,30 @@ def _serialize_trip(
     return out
 
 
+def _version_conflict(conn: sqlite3.Connection, trip: dict[str, Any], role: str):
+    """409 that carries the current trip, so the client can merge without another request."""
+    return (
+        jsonify(
+            {
+                "error": "version_conflict",
+                "message": "Trip was modified elsewhere. Merge with the current version and retry.",
+                "current_version": trip["version"],
+                "current_etag": trip["etag"],
+                "trip": _serialize_trip(conn, trip, role=role),
+            }
+        ),
+        409,
+    )
+
+
 @bp.get("")
 @require_auth
 def list_trips():
-    """List owned & shared trips. Supports ``?since=<iso>&include_deleted=1`` for delta sync."""
+    """List owned & shared trips. Supports ``?since=<iso>&include_deleted=1`` for delta sync.
+
+    ``since`` is inclusive: timestamps have one-second resolution, so a change made in the same
+    second as the last sync is sent again rather than missed.
+    """
     conn = get_db()
     uid = g.current_user["id"]
     since = request.args.get("since")
@@ -80,7 +103,7 @@ def list_trips():
     now = utc_now()
 
     where_deleted = "" if include_deleted else "AND t.deleted_at IS NULL"
-    where_since = "AND t.updated_at > ?" if since else ""
+    where_since = "AND t.updated_at >= ?" if since else ""
 
     params: list[Any] = [uid]
     if since:
@@ -132,7 +155,11 @@ def list_trips():
 @bp.post("")
 @require_auth
 def create_trip():
-    """Create a trip — works with a full tripv config OR just city stops (no bookings yet)."""
+    """Create a trip — works with a full tripv config OR just city stops (no bookings yet).
+
+    A client may choose the trip's ``id`` (a UUID). Repeating the request then returns the trip
+    that already exists (200) instead of creating a duplicate.
+    """
     body = request.get_json(silent=True) or {}
     cfg_raw = body.get("config") if isinstance(body.get("config"), dict) else {}
     title = str(body.get("title") or cfg_raw.get("title") or "").strip()
@@ -140,14 +167,24 @@ def create_trip():
         return jsonify({"error": "missing_title", "message": "Trip title is required."}), 400
 
     stops_in = body.get("stops") if isinstance(body.get("stops"), list) else []
+    conn = get_db()
     trip_id = new_id()
+    if body.get("id"):
+        try:
+            trip_id = str(uuid.UUID(str(body["id"])))
+        except ValueError:
+            return jsonify({"error": "invalid_id", "message": "id must be a UUID."}), 400
+        taken = row_to_dict(conn.execute("SELECT * FROM trips WHERE id = ?", (trip_id,)).fetchone())
+        if taken:
+            if taken["owner_id"] != g.current_user["id"] or taken["deleted_at"]:
+                return jsonify({"error": "id_taken", "message": "That trip id is already used."}), 409
+            return jsonify({"trip": _serialize_trip(conn, taken, role="owner")})
     now = utc_now()
     slug = str(body.get("slug") or "").strip() or None
     cal_off = body.get("calendar_offset", cfg_raw.get("calendarOffset"))
     focus = body.get("focus", cfg_raw.get("focus"))
     focus_json = json.dumps(focus) if isinstance(focus, list) else None
 
-    conn = get_db()
     try:
         with conn:
             conn.execute(
@@ -155,7 +192,7 @@ def create_trip():
                 INSERT INTO trips (
                     id, owner_id, slug, title, start_date, end_date, calendar_offset,
                     focus_json, meta_json, version, etag, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', 1, 'pending', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)
                 """,
                 (
                     trip_id,
@@ -166,6 +203,7 @@ def create_trip():
                     body.get("end_date"),
                     cal_off,
                     focus_json,
+                    merge_trip_meta(None, name=body.get("name"), cfg=cfg_raw),
                     now,
                     now,
                 ),
@@ -217,7 +255,7 @@ def create_trip():
                 "UPDATE trips SET start_date = ?, end_date = ?, etag = ? WHERE id = ?",
                 (start_date, end_date, etag, trip_id),
             )
-    except ValueError as exc:
+    except (ValueError, sqlite3.IntegrityError) as exc:
         return jsonify({"error": "invalid_trip_data", "message": str(exc)}), 400
 
     trip_row = row_to_dict(conn.execute("SELECT * FROM trips WHERE id = ?", (trip_id,)).fetchone())
@@ -270,47 +308,38 @@ def update_trip(trip_id: str):
 
     if_match = request.headers.get("If-Match", "").strip('"')
     if if_match and if_match != trip["etag"]:
-        return (
-            jsonify(
-                {
-                    "error": "version_conflict",
-                    "message": "Trip was modified elsewhere. Fetch the latest version and merge.",
-                    "current_version": trip["version"],
-                    "current_etag": trip["etag"],
-                }
-            ),
-            409,
-        )
+        return _version_conflict(conn, trip, role)
     if "base_version" in body and int(body["base_version"]) != int(trip["version"]):
-        return (
-            jsonify(
-                {
-                    "error": "version_conflict",
-                    "message": "Trip version mismatch. Fetch the latest version and merge.",
-                    "current_version": trip["version"],
-                    "current_etag": trip["etag"],
-                }
-            ),
-            409,
-        )
+        return _version_conflict(conn, trip, role)
 
+    # A config is the whole trip, so optional keys missing from it were removed.
     cfg_in = body.get("config") if isinstance(body.get("config"), dict) else None
     new_title = str(body.get("title") or (cfg_in.get("title") if cfg_in else None) or trip["title"]).strip()
     cal_off = body.get(
         "calendar_offset",
-        cfg_in.get("calendarOffset") if (cfg_in and "calendarOffset" in cfg_in) else trip["calendar_offset"],
+        cfg_in.get("calendarOffset") if cfg_in is not None else trip["calendar_offset"],
     )
-    focus_val = body.get("focus", cfg_in.get("focus") if (cfg_in and "focus" in cfg_in) else None)
-    focus_json = json.dumps(focus_val) if isinstance(focus_val, list) else trip["focus_json"]
+    focus_val = body.get("focus", cfg_in.get("focus") if cfg_in is not None else None)
+    if isinstance(focus_val, list):
+        focus_json = json.dumps(focus_val)
+    else:
+        focus_json = None if cfg_in is not None else trip["focus_json"]
+    meta_json = merge_trip_meta(trip["meta_json"], name=body.get("name"), cfg=cfg_in)
     now = utc_now()
 
     try:
         with conn:
+            # take the write lock, then make sure nobody saved since the version check above
+            conn.execute("BEGIN IMMEDIATE")
+            latest = row_to_dict(conn.execute("SELECT * FROM trips WHERE id = ?", (trip_id,)).fetchone())
+            assert latest is not None
+            if latest["version"] != trip["version"]:
+                return _version_conflict(conn, latest, role)
             if cfg_in is not None:
                 replace_trip_contents(conn, trip_id, cfg_in, now=now)
             conn.execute(
-                "UPDATE trips SET title = ?, calendar_offset = ?, focus_json = ? WHERE id = ?",
-                (new_title, cal_off, focus_json, trip_id),
+                "UPDATE trips SET title = ?, calendar_offset = ?, focus_json = ?, meta_json = ? WHERE id = ?",
+                (new_title, cal_off, focus_json, meta_json, trip_id),
             )
             if "start_date" in body or "end_date" in body:
                 conn.execute(
@@ -323,7 +352,7 @@ def update_trip(trip_id: str):
                 now=now,
                 recompute_dates=("start_date" not in body and "end_date" not in body),
             )
-    except ValueError as exc:
+    except (ValueError, sqlite3.IntegrityError) as exc:
         return jsonify({"error": "invalid_trip_data", "message": str(exc)}), 400
 
     stops = load_active_stops(conn, trip_id)
@@ -339,6 +368,8 @@ def update_trip(trip_id: str):
                 auto_apply_unlocked=bool(body.get("auto_apply_unlocked", False)),
             )
             stops = load_active_stops(conn, trip_id)
+            updated = row_to_dict(conn.execute("SELECT * FROM trips WHERE id = ?", (trip_id,)).fetchone())
+            assert updated is not None
 
     pending_cnt = conn.execute(
         "SELECT COUNT(*) FROM trip_proposals WHERE trip_id = ? AND status = 'pending'",
@@ -918,7 +949,7 @@ def create_stop(trip_id: str):
                 now,
             ),
         )
-        conn.execute("UPDATE trips SET updated_at = ? WHERE id = ?", (now, trip_id))
+        bump_trip_version(conn, trip_id, now=now, recompute_dates=False)
 
     stop = row_to_dict(conn.execute("SELECT * FROM trip_stops WHERE id = ?", (stop_id,)).fetchone())
     return jsonify({"stop": stop}), 201
@@ -968,7 +999,7 @@ def update_stop(trip_id: str, stop_id: str):
         )
         if cur.rowcount == 0:
             return jsonify({"error": "not_found", "message": "Stop not found."}), 404
-        conn.execute("UPDATE trips SET updated_at = ? WHERE id = ?", (now, trip_id))
+        bump_trip_version(conn, trip_id, now=now, recompute_dates=False)
 
     stop = row_to_dict(conn.execute("SELECT * FROM trip_stops WHERE id = ?", (stop_id,)).fetchone())
     return jsonify({"stop": stop})
@@ -992,7 +1023,7 @@ def delete_stop(trip_id: str, stop_id: str):
         )
         if cur.rowcount == 0:
             return jsonify({"error": "not_found", "message": "Stop not found."}), 404
-        conn.execute("UPDATE trips SET updated_at = ? WHERE id = ?", (now, trip_id))
+        bump_trip_version(conn, trip_id, now=now, recompute_dates=False)
     return jsonify({"ok": True})
 
 

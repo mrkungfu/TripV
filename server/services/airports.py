@@ -152,19 +152,23 @@ def lookup_airport(conn: sqlite3.Connection, code: str) -> dict[str, Any] | None
     return row_to_dict(row)
 
 
-def search_airports(conn: sqlite3.Connection, query: str, limit: int = 20) -> list[dict[str, Any]]:
+def search_airports(
+    conn: sqlite3.Connection, query: str, limit: int = 20, *, scheduled_only: bool = False
+) -> list[dict[str, Any]]:
+    """Search by code, name or city; ``scheduled_only`` leaves out airfields without airline service."""
     q = (query or "").strip()
     if not q:
         return []
     q_up = q.upper()
     like = f"%{q}%"
+    only = "AND iata_code IS NOT NULL AND scheduled_service = 'yes'" if scheduled_only else ""
     rows = conn.execute(
-        """
+        f"""
         SELECT * FROM airports
-        WHERE iata_code = ?
+        WHERE (iata_code = ?
            OR icao_code = ?
            OR name LIKE ? COLLATE NOCASE
-           OR municipality LIKE ? COLLATE NOCASE
+           OR municipality LIKE ? COLLATE NOCASE) {only}
         ORDER BY
             CASE WHEN iata_code = ? THEN 0 WHEN icao_code = ? THEN 1 ELSE 2 END,
             CASE type

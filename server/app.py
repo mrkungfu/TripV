@@ -29,6 +29,9 @@ def create_app(settings: Settings | None = None) -> Flask:
     init_db(cfg.db_path)
 
     app = Flask(__name__, static_folder=None)
+    # Key order matters to the client: a place's default colour comes from its position in "places",
+    # and people read and edit the config as JSON.
+    app.json.sort_keys = False
     app.config["SETTINGS"] = cfg
     app.config["SECRET_KEY"] = cfg.secret_key
     app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024  # 32 MB max upload / raw email

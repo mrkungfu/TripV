@@ -150,7 +150,7 @@ class GoogleGeoService:
                 "X-Goog-FieldMask": (
                     "places.id,places.displayName,places.formattedAddress,places.location,"
                     "places.nationalPhoneNumber,places.internationalPhoneNumber,places.websiteUri,"
-                    "places.primaryType,places.rating"
+                    "places.primaryType,places.rating,places.addressComponents"
                 ),
             },
             method="POST",
@@ -166,6 +166,11 @@ class GoogleGeoService:
         places = []
         for p in data.get("places", []):
             loc = p.get("location", {})
+            comps = {t: c for c in p.get("addressComponents", []) for t in c.get("types", [])}
+            city = comps.get("locality") or comps.get("postal_town") or comps.get("administrative_area_level_1") or {}
+            name = city.get("longText", "")
+            if comps.get("administrative_area_level_1", {}).get("longText") == "Tokyo" and name.endswith(" City"):
+                name = "Tokyo"  # its wards ("Shinjuku City") come back as cities of their own
             places.append(
                 {
                     "google_place_id": p.get("id"),
@@ -177,6 +182,8 @@ class GoogleGeoService:
                     "url": p.get("websiteUri", ""),
                     "primary_type": p.get("primaryType", ""),
                     "rating": p.get("rating"),
+                    "city": name,
+                    "country_code": comps.get("country", {}).get("shortText", ""),
                 }
             )
         out = {"places": places}

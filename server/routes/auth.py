@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, current_app, g, jsonify, request
 
-from server.auth import create_user, issue_api_token, require_auth, verify_password
+from server.auth import (
+    SESSION_COOKIE,
+    SESSION_DAYS,
+    authenticate_request,
+    create_user,
+    issue_api_token,
+    require_auth,
+    verify_password,
+)
 from server.db import get_db, rows_to_dicts, utc_now
 
 bp = Blueprint("auth", __name__, url_prefix="/api/v1/auth")
@@ -26,13 +35,39 @@ def _user_payload(user: dict) -> dict:
     }
 
 
+def _signed_in(conn, user: dict, body: dict, status: int):
+    """Issue a token for a new sign-in.
+
+    ``"session": true`` (the web app) puts it in an HttpOnly cookie that page scripts can't read;
+    otherwise it is returned in the body for the client to store.
+    """
+    device_name = str(body.get("device_name") or "default").strip()
+    if not body.get("session"):
+        raw_token, token_meta = issue_api_token(conn, user_id=user["id"], name=device_name)
+        return jsonify({"user": _user_payload(user), "token": raw_token, "token_id": token_meta["id"]}), status
+
+    expires = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=SESSION_DAYS)
+    raw_token, token_meta = issue_api_token(
+        conn, user_id=user["id"], name=device_name, expires_at=expires.isoformat().replace("+00:00", "Z")
+    )
+    resp = jsonify({"user": _user_payload(user), "token_id": token_meta["id"]})
+    resp.set_cookie(
+        SESSION_COOKIE,
+        raw_token,
+        max_age=SESSION_DAYS * 86400,
+        httponly=True,
+        samesite="Lax",
+        secure=request.is_secure,
+    )
+    return resp, status
+
+
 @bp.post("/register")
 def register():
     body = request.get_json(silent=True) or {}
     email = str(body.get("email") or "").strip().lower()
     password = str(body.get("password") or "")
     display_name = str(body.get("display_name") or "").strip()
-    device_name = str(body.get("device_name") or "default").strip()
 
     if not email or "@" not in email:
         return jsonify({"error": "invalid_email", "message": "A valid email address is required."}), 400
@@ -45,17 +80,7 @@ def register():
     except sqlite3.IntegrityError:
         return jsonify({"error": "email_exists", "message": "An account with that email already exists."}), 409
 
-    raw_token, token_meta = issue_api_token(conn, user_id=user["id"], name=device_name)
-    return (
-        jsonify(
-            {
-                "user": _user_payload(user),
-                "token": raw_token,
-                "token_id": token_meta["id"],
-            }
-        ),
-        201,
-    )
+    return _signed_in(conn, user, body, 201)
 
 
 @bp.post("/login")
@@ -63,22 +88,20 @@ def login():
     body = request.get_json(silent=True) or {}
     email = str(body.get("email") or "").strip().lower()
     password = str(body.get("password") or "")
-    device_name = str(body.get("device_name") or "default").strip()
 
     conn = get_db()
     row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
     if not row or not verify_password(row["password_hash"], password):
         return jsonify({"error": "invalid_credentials", "message": "Invalid email or password."}), 401
 
-    user = dict(row)
-    raw_token, token_meta = issue_api_token(conn, user_id=user["id"], name=device_name)
-    return jsonify(
-        {
-            "user": _user_payload(user),
-            "token": raw_token,
-            "token_id": token_meta["id"],
-        }
-    )
+    return _signed_in(conn, dict(row), body, 200)
+
+
+@bp.get("/session")
+def session():
+    """Who is signed in, if anyone. Always 200, so the web app can tell "signed out" from "no backend"."""
+    user = authenticate_request()
+    return jsonify({"user": _user_payload(user) if user else None})
 
 
 @bp.post("/logout")
@@ -90,7 +113,9 @@ def logout():
             "UPDATE api_tokens SET revoked_at = ? WHERE id = ?",
             (utc_now(), g.current_token_id),
         )
-    return jsonify({"ok": True})
+    resp = jsonify({"ok": True})
+    resp.delete_cookie(SESSION_COOKIE)
+    return resp
 
 
 @bp.get("/me")

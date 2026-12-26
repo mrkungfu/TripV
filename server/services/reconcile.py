@@ -380,6 +380,8 @@ def persist_reconciliation_proposals(
                     "resolved_at": resolved_at,
                 }
             )
+        if any(p["status"] == "auto_applied" for p in created):
+            bump_trip_version(conn, trip_id, now=now)
 
     return created
 
@@ -405,6 +407,7 @@ def apply_proposal(
                     f"UPDATE trip_stops SET {col} = ?, updated_at = ? WHERE id = ? AND trip_id = ?",
                     (payload.get("new_value"), now, payload["stop_id"], trip_id),
                 )
+                bump_trip_version(conn, trip_id, now=now)
         elif ptype == "stop_insert":
             max_order = conn.execute(
                 "SELECT COALESCE(MAX(sort_order), -1) FROM trip_stops WHERE trip_id = ? AND deleted_at IS NULL",
@@ -434,6 +437,7 @@ def apply_proposal(
                     now,
                 ),
             )
+            bump_trip_version(conn, trip_id, now=now)
         elif ptype == "booking_import":
             email_id = proposal.get("email_id")
             for pk, pval in (payload.get("places") or {}).items():
